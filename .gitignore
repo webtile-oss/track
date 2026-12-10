@@ -1,0 +1,32 @@
+# Build outputs
+bin/
+dist/
+licenses/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Benchmark scratch outputs
+research/bench/bin/
+research/bench/data/
+research/bench/out/
+research/bench/out2/
+research/bench/tmp/
+
+# Local editor, tool, and Joxo collaboration state (never committed to public OSS repos)
+.DS_Store
+.directory
+.gitnexus/
+.joxo/
+.agents/
+.claude/
+.codex/
+.gemini/
+.pi/
+.mcp.json
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+JOXO.md
+JOXO_CONTEXT.md

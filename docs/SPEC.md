@@ -1,0 +1,177 @@
+# Webtile Track (`webtile-track`) — Product & Architecture Specification (v0.1)
+
+## 1. Purpose, Product Promise, and Suite Boundaries
+
+Webtile Track is a local-first, single-binary (`CGO_ENABLED=0` Go) codebase bug-pattern memory and native MCP server. It captures resolved bugs, failed attempts ("dead ends"), structural fix recipes, verification commands, and blast-radius anchors per repository so AI coding agents retrieve exact debugging guidance immediately instead of repeating failed hypotheses across sessions.
+
+### 1.1 Product Promise
+
+- **Zero-inference ironclad core:** Every capture, signature extraction, deduplication, staleness check, and tiered lookup runs deterministically in Go with zero required LLM API keys, zero neural runtimes, and zero cloud dependencies.
+- **Optional calling-agent semantic enrichment:** When a coding agent verifies a fix, a single `record` MCP tool call lets the active agent (which already holds the diagnosis in context) enrich the deterministic skeleton with causal `rootCause`, mental `deadEnds`, and generalized `fixPattern` at zero extra API-key cost.
+- **Silent unless useful:** Hooks emit zero bytes on miss. Retrieval enforces a strict relevance cutoff and an honest 3-state verdict (`found`, `none`, `unknown`) so irrelevant cards never pollute agent context.
+- **Zero repository pollution by default:** SQLite stores live under `<userDataDir>/webtile/track/repos/<repo-id>.db` keyed by canonical git common-dir (so all git worktrees share one store). Teams opt in to sharing via explicit JSONL export/import.
+- **Unified Webtile suite citizen:** Shares the single Webtile installer (`https://webtile.sh/install`), `catalog.json` (`scrape` :4242, `focus` :4243, `search` :4244, `track` :4245), `setup`/`setup --undo` harness wiring, `0600` Unix-socket + loopback daemon conventions, and MIT licensing.
+
+### 1.2 Explicit Non-Goals (v0.1)
+
+- No general chat/conversation memory or session-transcript summarization daemon.
+- No bundled cgo libraries (no cgo tree-sitter, no cgo SQLite, no Dolt, no Chroma sidecar, no Python/Node/Docker).
+- No automatic writes to user repository `CLAUDE.md` / `AGENTS.md` / `docs/` directories.
+- No blame-based SZZ presented as ground truth, no SBFL/Ochiai coverage matrices, no BugCache hotspot cards, and no automatic shell command execution by the server (`executedByServer: false` contract).
+
+---
+
+## 2. Pattern Card Data Model (`internal/model`)
+
+Each Pattern Card is strictly size-budgeted (~150–350 tokens serialized) and carries explicit provenance and trust tiers:
+
+- `id`: stable unique identifier (`pat_<hex>`).
+- `tier`: `"verified"` (agent/human `record` or `workedCount > 0`), `"draft"` (auto-captured `fail -> pass` episode), or `"mined"` (deterministic git/session/doc mining).
+- `source`: `"agent_record"`, `"hook_episode"`, `"git_mine"`, `"session_mine"`, `"import"`, or `"cli"`.
+- `title`: concise <= 120 char identifier.
+- `signature`:
+  - `algo_version`: integer (v1).
+  - `fp_app`: SHA-256 of normalized in-app stack frames / structured diagnostic signature.
+  - `fp_all`: SHA-256 of all normalized frames / masked error lines.
+  - `diag_code`: structured compiler/linter/SARIF code when present (e.g., `TS6305`, `E0382`, `nilness`).
+  - `error_pattern`: masked/differenced canonical error line (<= 400 chars).
+  - `category`: fixed fix-template or tool category (e.g., `nil_check_added`, `operator_changed`, `defer_cleanup_added`, `build_order`, `tool_suggested`).
+  - `files`: anchored repository-relative file paths (capped at 12).
+  - `symbols`: anchored function/type/method names (capped at 16).
+- `root_cause`: causal explanation (from calling agent/human) or deterministic structural proxy (template + raise site + fix site + explicit inducing commit + verbatim commit/user line), <= 600 chars.
+- `dead_ends`: up to 6 concise ruled-out attempts (each <= 200 chars): undone hunks during an episode, reverted commits, or agent-recorded failed hypotheses.
+- `fix_pattern`: generalized fix recipe, tool-provided `SuggestedFix`, or minimized production-code edit summary, <= 800 chars.
+- `verify`:
+  - `repro`: reproduction command (<= 240 chars).
+  - `confirm`: fix-verification command (<= 240 chars).
+- `blast_radius`: up to 8 coupled files/test files/side-effect warnings (each <= 200 chars).
+- `provenance`:
+  - `fix_commit`: git SHA when known.
+  - `inducing_commit`: explicit reference only (`Fixes: <sha>` / `"regression from"`), never blame-SZZ fact.
+  - `patch_id`: `git patch-id --stable` for deduplication across rebases/cherry-picks.
+  - `worked_count`, `failed_count`: verified outcome counters driving Wilson lower-bound trust score.
+  - `freshness`: `"fresh"`, `"drifted"`, or `"stale"`, computed deterministically from `git diff <fix_commit>..HEAD` and anchor line hashes.
+  - `drift_reason`: short explanation when `drifted` or `stale`.
+  - `created_at`, `updated_at`, `last_verified_at`: RFC 3339 UTC timestamps.
+
+Every retrieved card is returned inside an explicit untrusted-data framing contract (`advisory: true`, `executed_by_server: false`) so agents verify guidance against live code before acting.
+
+---
+
+## 3. Deterministic Generation Pipelines
+
+### 3.1 Signature Extraction (`internal/signature`)
+
+1. **Structured-diagnostic-first (S1):** Parse `go test -json`, `rustc --message-format=json`, SARIF (`ruleId` + `partialFingerprints`), TypeScript/Go compiler error lines before falling back to unstructured text.
+2. **Pass/fail log differencing (S5):** When a previous passing log for the same command exists in the session episode buffer, subtract masked lines seen in the passing run before fingerprinting.
+3. **Sentry/Socorro layered stack grouping (S2–S3) + `maruel/panicparse/v2` (S4):** Parse Go panics and `-race` output cleanly; filter configurable irrelevant/runtime/stdlib frames; mask volatile paths, line numbers, timestamps, hex addresses, UUIDs, goroutine/PIDs; emit both `fp_app` and `fp_all` under `algo_version = 1`.
+4. **Go source-derived error templates (S6):** For Go repos, parse `fmt.Errorf`, `errors.New`, `panic`, and `slog`/`log` string templates via stdlib `go/parser` to map runtime output back to its exact raise site and symbol.
+5. **Code-aware tokenizer (R2):** Expand camelCase, snake_case, dotted identifiers, and file paths into normalized search tokens alongside the original tokens before FTS5 insert and query.
+
+### 3.2 Fix Classification & Noise Filtering (`internal/classifier`)
+
+1. **Tool-provided fixes (F2):** Capture `go/analysis` `SuggestedFixes` and `rustc` `suggested_replacement` verbatim as highest-trust `fix_pattern`.
+2. **Fix-template classifier (F1):** Match Go before/after AST diffs via stdlib `go/parser` + `go/ast` against a fixed catalog (`nil_check_added`, `bounds_check_added`, `error_check_added`, `defer_cleanup_added`, `comparison_op_changed`, `boolean_op_changed`, `literal_changed`, `callee_or_args_changed`, `context_check_added`, `lock_guard_added`), with lightweight diff heuristics for non-Go files.
+3. **Production/test split & noise removal (F7, G3, G4):** Drop whitespace-only, comment-only, and pure rename hunks; route `*_test.*` / `test_*` / `*.spec.*` hunks to `verify` and production hunks to `fix_pattern`; compute canonical `patch_id` (`git patch-id --stable` equivalent).
+
+### 3.3 Live Episode Tracking & Grounded `record` (`internal/engine`)
+
+- `PostToolUse` on failing shell/test commands opens or updates an in-memory session episode `(repoID, sessionID, command, fp_app, fp_all, rawError, touchedFiles)`.
+- `PostToolUse` on file edits attaches edited files and tracks reverted/undone hunks within the episode as deterministic `dead_ends`.
+- When the same command transitions fail -> pass **with at least one intervening edit** (flaky-run guard L7), the daemon saves a `draft` card (deduped by `patch_id`/`fp_app`) and returns a single compact nudge encouraging the agent to call `record` with causal `root_cause` and `dead_ends`.
+- `record` runs the **Programmatic Grounding Gate**:
+  1. Scrubs secrets (API keys, bearer tokens, PEM blocks, URL credentials, high-entropy strings) via `internal/safety`.
+  2. Screens 7 prompt-injection heuristics; suspicious payloads are quarantined rather than indexed into active recall.
+  3. Verifies cited `files` exist in the repository at `fix_commit` or `HEAD` (flags/drops nonexistent paths).
+  4. Enforces strict field character/item caps.
+  5. Deduplicates on `patch_id` / `fp_app` or explicitly supersedes prior cards (`supersedes`), never leaving silent contradictions.
+
+### 3.4 Cold-Start Deterministic Miners (`internal/miner`)
+
+- **`mine --git`:** Scans `git log` for fix commits (`fix:`, `bug:`, `Fixes #`), extracts explicit inducing-commit references (`Fixes: <sha>`, `"regression from"`, G1), detects `Revert "..."` -> subsequent fix pairs as deterministic `dead_ends`, computes production/test split (G3) and `patch_id` (G4), and builds the file co-change coupling table with `code-maat` thresholds (min 5 revisions, min 30% coupling, ignore changesets > 30 files, G5). Stored as tier `"mined"`.
+- **`mine --sessions` (opt-in):** Scans local Claude Code / Codex / Pi JSONL transcripts for mechanical `fail -> edit -> fail -> edit -> pass` episodes and verbatim user corrections after errors.
+- **`import`:** Imports `docs/solutions/*.md` (YAML frontmatter + headings), `.projectmem/events.jsonl`, `.agent-memory/records.jsonl`, or `webtile-track` JSONL snapshots.
+
+---
+
+## 4. Storage Engine, Schema & Tiered Retrieval (`internal/store`)
+
+### 4.1 Storage Engine Contract
+
+- Primary engine: `modernc.org/sqlite` v1.64.0 (pure Go, `CGO_ENABLED=0`, SQLite 3.54.1, bundled FTS5) with `modernc.org/libc` version pinned and enforced by `make check-libc-pin`.
+- Isolated behind a thin `database/sql` driver interface so `ncruces/go-sqlite3` remains a drop-in fallback.
+- Operational safety rules (derived from `cznic/sqlite` and `ncruces/go-sqlite3` issue audits):
+  1. Daemon-only file ownership; single writer pool (`SetMaxOpenConns(1)`, `_txlock=immediate`) and bounded read pool (max 4).
+  2. `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`.
+  3. Create parent directory before open; translate SQLite Error 14 (`SQLITE_CANTOPEN`) into actionable diagnostics.
+  4. Refuse WAL on detected network filesystems (fall back to rollback journal or return `STORE_UNAVAILABLE`).
+  5. `cards` table is authoritative; `cards_fts` (`content=''`, `contentless_delete=1`, `unicode61`) and `cards_tri` (`content=''`, `contentless_delete=1`, `trigram`) are derived and automatically rebuilt if `PRAGMA quick_check` or FTS5 `integrity-check` fails on open.
+
+### 4.2 Tiered Retrieval & Strict Cutoff
+
+Lookup executes tiers in order and exits early on authoritative hits:
+
+1. **Tier 1 (Exact fingerprint, ~3 us):** `fp_app`, then `fp_all` (`algo_version = 1`).
+2. **Tier 2 (Structured diagnostic):** Exact `diag_code` + file/symbol anchor overlap.
+3. **Tier 3 (DF-pruned BM25F):** Code-aware tokenization -> query `fts5vocab` document frequencies -> drop common tokens exceeding the DF ratio threshold (keeping >= 2 rarest tokens) -> `AND` query first, fallback to `OR` only if `< 3` hits -> `bm25(cards_fts, 8.0, 4.0, 2.0, 1.0)`.
+4. **Tier 4 (Trigram fallback):** Only when Tier 3 returns 0 hits, query `cards_tri` on `signature` and `symbols`.
+5. **Graph boost + Fusion + Trust + Cutoff:** Add 1-hop `cochange` coupled-file boost -> Reciprocal Rank Fusion (`k = 60`) -> multiply by Wilson lower bound on `(worked_count, failed_count)` (with tier prior: `verified > draft > mined`) and git freshness multiplier (`fresh: 1.0`, `drifted: 0.65`, `stale: 0.0` excluded unless `include_stale: true`) -> enforce minimum IDF-mass + anchor/signature match cutoff. Return `status: "none"` rather than noise.
+
+---
+
+## 5. Shared Daemon, MCP Server, Hooks & CLI
+
+### 5.1 Shared Daemon (`internal/daemon`)
+
+- Default socket: `$XDG_RUNTIME_DIR/webtile/track/daemon.sock` (fallback `<userCacheDir>/webtile/track/daemon.sock`, `0600`).
+- Default TCP: `127.0.0.1:4245` (auto-started daemons bind socket-only on Unix; non-loopback TCP requires `WEBTILE_TRACK_AUTH_TOKEN`).
+- DNS-rebinding `Host` allowlist validation, Bearer auth on TCP when configured, file-locked detached autostart, 30-minute idle shutdown, graceful drain.
+- HTTP endpoints: `GET /healthz`, `POST /v1/lookup`, `POST /v1/record`, `POST /v1/feedback`, `POST /v1/inspect`, `POST /v1/precheck`, `POST /v1/hook/event`, `POST /v1/mine`, `GET /v1/status`, and Streamable HTTP MCP on `/mcp`.
+
+### 5.2 Native MCP Server (`internal/mcpserver`)
+
+Server identity: `webtile-track` (`Webtile Track`), using `github.com/modelcontextprotocol/go-sdk v1.9.0` with strict closed JSON schemas and 5 focused tools:
+
+| Tool | Purpose |
+| --- | --- |
+| `lookup` | Query by error output, diagnostics, symptom text, file, or symbol. Returns 3-state `status` (`found \| none \| unknown`) + 1–3 compact Pattern Cards. |
+| `record` | Save or supersede a verified Pattern Card (runs secret scrubbing, injection quarantine, file-anchor validation, cap enforcement, and `patch_id` dedup). |
+| `feedback` | Record `worked`, `stale`, or `did_not_apply` outcome for a card ID (updates Wilson confidence and freshness immediately). |
+| `inspect` | Inspect one card's full provenance/outcomes (`id`), list unrefined `draft` episodes (`mode: "drafts"`), or view store stats/quarantine (`mode: "stats"`). |
+| `precheck` | File-scoped advisory check returning active `dead_ends`, coupled `blast_radius`, and open scars for target file(s). |
+
+### 5.3 Silent-Unless-Hit Harness Hooks (`webtile-track hook`)
+
+Supports `--harness claude|codex|pi|opencode|generic` and `--phase pre|post`:
+
+- **`pre` (Edit/Write `PreToolUse`):** Runs `precheck` on target file(s). Emits compact `additionalContext` **only** when active `dead_ends` or high-confidence scars exist; emits nothing otherwise. Never returns `decision: "block"`.
+- **`post` (Bash/Edit `PostToolUse`):**
+  - On failing command (exit != 0): extracts signature, updates active episode, runs `lookup`; injects 1 compact Pattern Card **only** if a `verified` (or exact-fingerprint `draft`) match clears the cutoff. Silent on miss.
+  - On edit: attaches touched files to active episode (silent).
+  - On command transitioning fail -> pass after >= 1 edit: saves `draft` card and emits a single 2-line nudge inviting the agent to call `record` with `root_cause` and `dead_ends`.
+
+### 5.4 CLI (`cmd/webtile-track`)
+
+Subcommands: `mcp`, `serve`, `stop`, `status`, `doctor`, `hook`, `lookup`, `record`, `feedback`, `inspect`, `precheck`, `mine`, `export`, `import`, `eval`, `setup`, `update`, `version`.
+
+---
+
+## 6. Security, Privacy, and Unified Installer
+
+- Secrets scrubbed before every persistence path (regex + Shannon entropy); best-effort limitation documented honestly.
+- 7 prompt-injection heuristics quarantine suspect records into `quarantine` table instead of active FTS5 recall.
+- Server never executes shell commands (`verify` commands are advisory strings only).
+- `WEBTILE_*` environment variables scrubbed from child git subprocesses; git subprocesses run with `stdin=nil` (`/dev/null`) and bounded timeouts to prevent stdio MCP hangs.
+- Unified installer (`scripts/webtile-install.sh`, `scripts/webtile-install.ps1`) + standalone installer (`scripts/install.sh`, `scripts/install.ps1`) + offline test suite (`scripts/install_test.sh`), aligned with `webtile-search/docs/UNIFIED_INSTALL.md`. Opt-in release check is **off** by default.
+
+---
+
+## 7. Verification & Quality Gates
+
+Every release must pass:
+1. `make check` (`fmt-check`, `tidy-check`, `check-libc-pin`, `vet`, `golangci-lint`, `go test -race ./...`, `CGO_ENABLED=0` static build).
+2. `make test-stress` (`go test -race -count=5 ./...`).
+3. `make vet-cross` (`windows/amd64`, `darwin/arm64`, `linux/arm64`).
+4. `make check-install` (offline installer test suite under scratch `TMPDIR`).
+5. `make check-licenses` (permissive licenses only) and `govulncheck ./...`.
+6. `webtile-track eval` (metamorphic signature stability, real-history repeat-failure Recall@1/@3/MRR, unseen-failure silence rate, contentless FTS5 10k-card latency & RSS measurement, and `SIGKILL` crash-recovery integrity test).

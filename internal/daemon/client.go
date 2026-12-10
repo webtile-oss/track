@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/webtile-oss/track/internal/model"
@@ -56,10 +57,12 @@ type ClientOptions struct {
 // Client calls a running webtile-track daemon over a Unix socket or HTTP TCP. It implements model.Backend and
 // is safe for concurrent use.
 type Client struct {
-	http      *http.Client
-	transport *http.Transport
-	baseURL   string
-	authToken string
+	http           *http.Client
+	transport      *http.Transport
+	baseURL        string
+	authToken      string
+	isTCP          bool
+	serverVerified atomic.Bool
 }
 
 var _ model.Backend = (*Client)(nil)
@@ -77,6 +80,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 			return nil, err
 		}
 		c.baseURL = base
+		c.isTCP = true
 		c.transport = newClientTransport(tcpDialer)
 	default:
 		return nil, errors.New("daemon: client requires a socket path or base URL")
@@ -105,11 +109,29 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// Health calls GET /healthz and returns the daemon health document.
+// Health calls GET /healthz and returns the daemon health document. Over TCP with an auth token, it sends a
+// fresh challenge nonce without revealing the token and verifies the daemon's HMAC proof so a port squatter
+// cannot steal credentials or spoof health.
 func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
+	path := healthzPath
+	nonce := ""
+	if c.isTCP && c.authToken != "" {
+		var err error
+		nonce, err = randomNonce()
+		if err != nil {
+			return nil, err
+		}
+		path = healthzPath + "?nonce=" + nonce
+	}
 	var out HealthResponse
-	if err := c.do(ctx, http.MethodGet, healthzPath, nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return nil, err
+	}
+	if c.isTCP && c.authToken != "" {
+		if !verifyHealthzProof(c.authToken, nonce, out.AuthProof) {
+			return nil, terr.New(terr.CodeUnauthorized, "daemon at "+c.baseURL+" failed server authentication")
+		}
+		c.serverVerified.Store(true)
 	}
 	return &out, nil
 }
@@ -188,6 +210,12 @@ func (c *Client) post(ctx context.Context, path string, in, out any) error {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body []byte, out any) error {
+	isHealth := path == healthzPath || strings.HasPrefix(path, healthzPath+"?")
+	if !isHealth && c.isTCP && c.authToken != "" && !c.serverVerified.Load() {
+		if _, err := c.Health(ctx); err != nil {
+			return err
+		}
+	}
 	var payload io.Reader
 	if body != nil {
 		payload = bytes.NewReader(body)
@@ -200,7 +228,7 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, out a
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.authToken != "" {
+	if !isHealth && c.authToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.authToken)
 	}
 

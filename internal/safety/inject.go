@@ -144,14 +144,29 @@ func DetectInjection(texts ...string) []string {
 	return slices.Sorted(maps.Keys(found))
 }
 
-// screenVariants returns text, followed by its copy without invisible or format characters when that copy
-// differs from text.
+// screenVariants returns text, followed by a normalized copy with invisible/format characters stripped and
+// fullwidth ASCII forms folded to ASCII when that copy differs from text.
 func screenVariants(text string) []string {
-	stripped := stripInvisible(text)
-	if stripped == text {
+	normalized := foldFullwidth(stripInvisible(text))
+	if normalized == text {
 		return []string{text}
 	}
-	return []string{text, stripped}
+	return []string{text, normalized}
+}
+
+// foldFullwidth maps Unicode fullwidth ASCII forms (U+FF01..U+FF5E) and ideographic space (U+3000) to plain
+// ASCII so homoglyph-smuggled prompt injections cannot bypass pattern heuristics.
+func foldFullwidth(text string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xFF01 && r <= 0xFF5E:
+			return r - 0xFEE0
+		case r == 0x3000:
+			return ' '
+		default:
+			return r
+		}
+	}, text)
 }
 
 // isHiddenRune reports whether r is a zero-width, bidirectional-control, word-joiner, soft-hyphen, or

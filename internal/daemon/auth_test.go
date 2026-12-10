@@ -2,14 +2,18 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/webtile-oss/track/internal/brand"
 	"github.com/webtile-oss/track/internal/model"
 )
 
@@ -283,5 +287,59 @@ func TestDefaultListenTargetsAreSocketOnlyOnUnix(t *testing.T) {
 	}
 	if listen != listenOff || socket != DefaultSocketPath() {
 		t.Fatalf("resolveListenTargets = (%q, %q), want (%q, %q)", listen, socket, listenOff, DefaultSocketPath())
+	}
+}
+
+// TestTCPClientAuthenticatesServerBeforeSendingTokenOrPayload verifies that a TCP port squatter pretending to be
+// webtile-track on /healthz never receives the Bearer token or any request payload.
+func TestTCPClientAuthenticatesServerBeforeSendingTokenOrPayload(t *testing.T) {
+	t.Parallel()
+
+	var leakedAuth atomic.Bool
+	var receivedPost atomic.Bool
+	squatter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			leakedAuth.Store(true)
+		}
+		if r.Method != http.MethodGet || r.URL.Path != healthzPath {
+			receivedPost.Store(true)
+			http.Error(w, "unexpected request", http.StatusTeapot)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(HealthResponse{
+			OK:        true,
+			Service:   brand.BinaryName,
+			Version:   "spoof",
+			PID:       1,
+			AuthProof: "0000000000000000000000000000000000000000000000000000000000000000",
+		})
+	}))
+	defer squatter.Close()
+
+	if _, ok := probeEndpoint(t.Context(), Endpoint{BaseURL: squatter.URL}, testToken); ok {
+		t.Fatal("probeEndpoint accepted a TCP squatter with an invalid auth_proof")
+	}
+
+	client, err := NewClient(ClientOptions{BaseURL: squatter.URL, AuthToken: testToken})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	if _, err := client.Health(t.Context()); err == nil {
+		t.Fatal("Client.Health accepted a TCP squatter with an invalid auth_proof")
+	}
+	if _, err := client.HandleHookEvent(t.Context(), model.HookEventRequest{Workspace: "/repo", Phase: "post", Output: "secret stderr"}); err == nil {
+		t.Fatal("Client.HandleHookEvent sent a hook payload to an unauthenticated TCP squatter")
+	}
+	if err := client.Shutdown(t.Context()); err == nil {
+		t.Fatal("Client.Shutdown succeeded against an unauthenticated TCP squatter")
+	}
+	if leakedAuth.Load() {
+		t.Fatal("Bearer token was sent to an unauthenticated TCP squatter")
+	}
+	if receivedPost.Load() {
+		t.Fatal("POST payload was sent to an unauthenticated TCP squatter")
 	}
 }

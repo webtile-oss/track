@@ -323,16 +323,18 @@ type InspectRequest struct {
 }
 
 // InspectResponse carries the requested card detail, draft list, quarantine list, or store stats. Advisory is
-// always true: nothing in the response is executed by the server, and quarantined payloads are untrusted.
+// always true and ExecutedByServer is always false: nothing in the response is executed by the server, and
+// quarantined payloads are untrusted.
 type InspectResponse struct {
-	RepoID     string           `json:"repo_id,omitempty"`
-	Advisory   bool             `json:"advisory"`
-	Card       *Card            `json:"card,omitempty"`
-	Anchors    []Anchor         `json:"anchors,omitempty"`
-	Outcomes   []Outcome        `json:"outcomes,omitempty"`
-	Drafts     []Card           `json:"drafts,omitempty"`
-	Quarantine []QuarantineItem `json:"quarantine,omitempty"`
-	Stats      *StoreStats      `json:"stats,omitempty"`
+	RepoID           string           `json:"repo_id,omitempty"`
+	Advisory         bool             `json:"advisory"`
+	ExecutedByServer bool             `json:"executed_by_server"`
+	Card             *Card            `json:"card,omitempty"`
+	Anchors          []Anchor         `json:"anchors,omitempty"`
+	Outcomes         []Outcome        `json:"outcomes,omitempty"`
+	Drafts           []Card           `json:"drafts,omitempty"`
+	Quarantine       []QuarantineItem `json:"quarantine,omitempty"`
+	Stats            *StoreStats      `json:"stats,omitempty"`
 }
 
 // PrecheckRequest requests file-scoped dead ends and blast-radius scars before editing files.

@@ -105,7 +105,7 @@ func dispatch(ctx context.Context, args []string, e runEnv) int {
 func commandList() []command {
 	return []command{
 		{name: "mcp", group: groupDaemon, summary: "Serve the native MCP server over stdio (joins or starts the shared daemon).", run: runMCP},
-		{name: "serve", group: groupDaemon, summary: "Run the shared local daemon over a Unix socket and loopback TCP.", run: runServe},
+		{name: "serve", group: groupDaemon, summary: "Run the shared local daemon (0600 Unix socket on Unix; loopback TCP on Windows).", run: runServe},
 		{name: "stop", group: groupDaemon, summary: "Stop the running shared daemon.", run: runStop},
 		{name: "status", group: groupDaemon, summary: "Show daemon, repository store, and card statistics.", run: runStatus},
 		{name: "doctor", group: groupDaemon, summary: "Check the data directory, git, the daemon, and agent harness registrations.", run: runDoctor},

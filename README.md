@@ -107,11 +107,11 @@ The MCP server is named `webtile-track` (title `Webtile Track`) and exposes five
 
 | Tool | Key Inputs | Returns |
 | --- | --- | --- |
-| `lookup` | `workspace`, `error_output`, `diagnostics`, `query`, `files`, `symbols`, `limit`, `include_stale` | 3-state `status` (`found`, `none`, or `unknown`), 1–3 ranked compact Pattern Cards, match reasons, and freshness state (`fresh`, `drifted`, `stale`). |
-| `record` | `workspace`, `title`, `error_output`, `error_pattern`, `files`, `symbols`, `root_cause`, `dead_ends`, `fix_pattern`, `verify_repro`, `verify_confirm`, `blast_radius`, `fix_commit`, `supersedes` | Stored or deduplicated card ID, tier (`verified` or `draft`), and whether secret scrubbing or injection quarantine triggered. |
-| `feedback` | `workspace`, `id`, `outcome` (`worked`, `failed`, `stale`, `did_not_apply`), `note` | Updated `worked_count`, `failed_count`, Wilson trust score, and freshness state. |
-| `inspect` | `workspace`, `mode` (`card`, `drafts`, `stats`, `quarantine`), `id`, `limit` | Full provenance and outcome history for one card, unrefined auto-captured drafts, store statistics, or quarantined inputs (marked `advisory: true`). |
-| `precheck` | `workspace`, `files`, `symbols` | File-scoped advisory warnings for active `dead_ends`, coupled `blast_radius` partners, and known scars before editing. |
+| `lookup` | `workspace`, `error_output`, `diag_code`, `query`, `files`, `symbols`, `limit`, `include_stale` | Lookup `status` (`found` or `none`), 1–3 ranked compact Pattern Cards, match reasons, and freshness state (`fresh`, `drifted`, `stale`). Store/daemon failures return typed error envelopes (`STORE_UNAVAILABLE`, `DAEMON_UNAVAILABLE`). |
+| `record` | `workspace`, `title`, `error_output`, `error_pattern`, `diag_code`, `category`, `files`, `symbols`, `root_cause`, `dead_ends`, `fix_pattern`, `verify_repro`, `verify_confirm`, `blast_radius`, `fix_commit`, `inducing_commit`, `patch_id`, `supersedes` | Stored or deduplicated card ID, tier (`verified` or `draft`), and whether secret scrubbing or injection quarantine triggered. |
+| `feedback` | `workspace`, `card_id`, `result` (`worked`, `failed`, `stale`, `did_not_apply`), `note` | Updated `worked_count`, `failed_count`, smoothed Wilson trust score, and freshness state. |
+| `inspect` | `workspace`, `mode` (`card`, `drafts`, `stats`, `quarantine`), `id`, `limit` | Full provenance and outcome history for one card, unrefined auto-captured drafts, store statistics, or sanitized quarantined entries (`advisory: true`, `executed_by_server: false`). |
+| `precheck` | `workspace`, `files`, `limit`, `include_stale` | File-scoped advisory warnings for active `dead_ends`, coupled `blast_radius` partners, and known scars before editing. |
 
 ## CLI and hooks
 
@@ -128,10 +128,10 @@ webtile-track precheck --file auth.go       # check recorded dead ends and blast
 webtile-track record --title "..." ...      # record a grounded Pattern Card
 webtile-track feedback --id ... --result worked
 webtile-track inspect --mode stats          # inspect a card, drafts, stats, or quarantine
-webtile-track mine --git                    # mine fix commits & co-change graph (no blame SZZ)
-webtile-track mine --sessions               # mine local Claude/Codex/Pi/opencode session logs
+webtile-track mine --mode git               # mine fix commits & co-change graph (no blame SZZ)
+webtile-track mine --mode sessions --session-path /path/to/session.jsonl
 webtile-track export --out .track.jsonl     # opt-in JSONL export (repo root or <dataDir>/exports)
-webtile-track import --in .track.jsonl      # import JSONL, docs/solutions, .projectmem, or .agent-memory
+webtile-track import --path .track.jsonl    # import JSONL, docs/solutions, .projectmem, or .agent-memory
 webtile-track eval                          # run the reproducible evaluation harness
 webtile-track hook --harness claude --phase pre
 webtile-track setup                         # connect agent harnesses
@@ -168,11 +168,11 @@ Measured in-house on `go1.27.4 linux/amd64` (20 CPUs, commit `25b3151`) via `WEB
 | Exact `fp_app` lookup (1,000 / 10,000 cards) | Zipf synthetic store (119 Zipf + 1 unique token/card), 1,000 timed samples after 50 warm-up | `35.8 µs` p50 / `135.8 µs` p99 (1k); `31.0 µs` p50 / `96.1 µs` p99 (10k) |
 | Rare-token lexical lookup (1k / 10k cards) | 1 unique token via `LookupLexical`, 1,000 samples | `197.3 µs` p50 / `627.5 µs` p99 (1k); `143.7 µs` p50 / `402.0 µs` p99 (10k) |
 | Common-token DF-pruned lookup (1k / 10k) | 3 common terms (89–91%, 50%, 40% DF), 0.25 DF prune, 1,000 samples | `0.73 ms` p50 / `2.10 ms` p99 (1k); `2.64 ms` p50 / `3.62 ms` p99 (10k) |
-| Unseen-token silence lookup (1k / 10k) | 2 absent tokens, 1,000 samples | `0.74 ms` p50 (1k); `0.20 ms` p50 / `0.34 ms` p99 (10k) |
+| Unseen-token silence lookup (1k / 10k) | 2 absent tokens, 1,000 samples | `0.74 ms` p50 / `0.85 ms` p99 (1k); `0.20 ms` p50 / `0.34 ms` p99 (10k) |
 | SQLite DB size (1,000 / 10,000 cards) | `page_count * page_size` with `contentless_delete=1` FTS5 | `3.20 MiB` (1k); `29.9 MiB` (10k); process RSS `30.7 MiB` |
 | Integrity & `SIGKILL` crash recovery | 300-card rebuild + reopen (`eval`), plus 3 real `SIGKILL` kills during writes (`TestCrashKillLoop`) | `300/300` (`1.000`) post-rebuild; `120/120` committed cards intact after 3 kills |
 
-Reproduce these measurements on your machine with:
+Microsecond latencies vary across runs with CPU frequency scaling and filesystem cache state. Reproduce these measurements on your machine with:
 
 ```sh
 webtile-track eval

@@ -89,9 +89,9 @@ func TestAutostartChildResolvesInheritedDataDir(t *testing.T) {
 	}
 }
 
-// TestEnsureRunningSendsPerUserTokenOnTCPProbe checks that a TCP probe authenticates with the per-user token of the
-// caller's data directory. A daemon that requires the token answers only when the probe presents it.
-func TestEnsureRunningSendsPerUserTokenOnTCPProbe(t *testing.T) {
+// TestEnsureRunningAuthenticatesTCPDaemonViaChallenge checks that a TCP probe never sends the Bearer token on
+// /healthz, challenges the server with a fresh nonce, and accepts a daemon that returns a valid HMAC proof.
+func TestEnsureRunningAuthenticatesTCPDaemonViaChallenge(t *testing.T) {
 	t.Parallel()
 
 	dataDir := t.TempDir()
@@ -104,12 +104,24 @@ func TestEnsureRunningSendsPerUserTokenOnTCPProbe(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer "+token {
-			w.WriteHeader(http.StatusUnauthorized)
+		if r.Header.Get("Authorization") != "" {
+			t.Error("TCP /healthz probe must not send Authorization header")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		nonce := r.URL.Query().Get("nonce")
+		if !healthzNoncePattern.MatchString(nonce) {
+			t.Errorf("TCP /healthz probe sent invalid nonce %q", nonce)
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(HealthResponse{OK: true, Service: brand.BinaryName, Version: "5.0.0"})
+		_ = json.NewEncoder(w).Encode(HealthResponse{
+			OK:        true,
+			Service:   brand.BinaryName,
+			Version:   "5.0.0",
+			AuthProof: healthzProof(token, nonce),
+		})
 	}))
 	t.Cleanup(ts.Close)
 

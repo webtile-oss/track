@@ -66,11 +66,12 @@ var loopbackHosts = []string{"127.0.0.1", "::1", "localhost"}
 
 // HealthResponse is the JSON body returned by GET /healthz.
 type HealthResponse struct {
-	OK       bool   `json:"ok"`
-	Service  string `json:"service"`
-	Version  string `json:"version"`
-	PID      int    `json:"pid"`
-	UptimeMs int64  `json:"uptime_ms"`
+	OK        bool   `json:"ok"`
+	Service   string `json:"service"`
+	Version   string `json:"version"`
+	PID       int    `json:"pid"`
+	UptimeMs  int64  `json:"uptime_ms"`
+	AuthProof string `json:"auth_proof,omitempty"`
 }
 
 // ShutdownResponse is the JSON body returned by POST /v1/shutdown.
@@ -128,6 +129,7 @@ type apiHandler struct {
 	startedAt  time.Time
 	mcp        http.Handler
 	logger     *slog.Logger
+	authToken  string
 	onShutdown func()
 	routes     map[string]route
 }
@@ -144,6 +146,7 @@ func newAPIHandler(cfg handlerConfig) http.Handler {
 		startedAt:  cfg.startedAt,
 		mcp:        cfg.mcp,
 		logger:     cfg.logger,
+		authToken:  cfg.authToken,
 		onShutdown: cfg.onShutdown,
 	}
 	if h.logger == nil {
@@ -219,13 +222,19 @@ func (h *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *apiHandler) healthz(w http.ResponseWriter, r *http.Request) {
-	h.writeJSON(w, r, http.StatusOK, HealthResponse{
+	resp := HealthResponse{
 		OK:       true,
 		Service:  brand.BinaryName,
 		Version:  h.version,
 		PID:      os.Getpid(),
 		UptimeMs: max(time.Since(h.startedAt).Milliseconds(), 0),
-	})
+	}
+	if h.authToken != "" {
+		if nonce := r.URL.Query().Get("nonce"); healthzNoncePattern.MatchString(nonce) {
+			resp.AuthProof = healthzProof(h.authToken, nonce)
+		}
+	}
+	h.writeJSON(w, r, http.StatusOK, resp)
 }
 
 // status answers GET /v1/status?workspace=... and POST /v1/status with an optional JSON body. The response always

@@ -55,6 +55,7 @@ type connectSettings struct {
 	socket         string
 	socketExplicit bool
 	listen         string
+	listenExplicit bool
 	authToken      string
 	// dataDir holds the per-user token of a TCP daemon. withConfig sets it from the configuration.
 	dataDir string
@@ -73,9 +74,10 @@ func (cf *connectFlags) resolve(fs *flag.FlagSet, getenv func(string) string) co
 		socket:         flagOrEnv(explicit["socket"], strings.TrimSpace(cf.socket), envSocket, daemon.DefaultSocketPath()),
 		socketExplicit: explicit["socket"] || envSocket != "",
 		listen:         flagOrEnv(explicit["listen"], strings.TrimSpace(cf.listen), envListen, config.DefaultListenAddr),
+		listenExplicit: explicit["listen"] || envListen != "",
 		authToken:      flagOrEnv(explicit["auth-token"], strings.TrimSpace(cf.authToken), envToken, ""),
 	}
-	if (explicit["listen"] || envListen != "") && !s.socketExplicit {
+	if s.listenExplicit && !s.socketExplicit {
 		s.socket = ""
 	}
 	if runtime.GOOS == "windows" {
@@ -175,16 +177,16 @@ func openBackend(ctx context.Context, e runEnv, cf *connectFlags, fs *flag.FlagS
 	return b, done, exitOK
 }
 
-// probeDaemon reports a running daemon without starting one. It tries the Unix socket first and then TCP, unless
-// --socket was set explicitly. It returns daemon.ErrDaemonUnreachable when no daemon answers. The caller owns the
-// returned client.
+// probeDaemon reports a running daemon without starting one. On Unix it probes only the Unix socket unless TCP was
+// explicitly configured; on Windows (where sockets are unavailable) it probes TCP. It returns
+// daemon.ErrDaemonUnreachable when no daemon answers. The caller owns the returned client.
 func probeDaemon(ctx context.Context, s connectSettings) (*daemon.Client, *daemon.HealthResponse, string, error) {
 	if s.socket != "" {
 		c, h, err := tryDaemon(ctx, daemon.ClientOptions{SocketPath: s.socket, AuthToken: s.authToken})
 		if err == nil {
 			return c, h, s.socket, nil
 		}
-		if !errors.Is(err, daemon.ErrDaemonUnreachable) || s.socketExplicit {
+		if !errors.Is(err, daemon.ErrDaemonUnreachable) || s.socketExplicit || (runtime.GOOS != "windows" && !s.listenExplicit) {
 			return nil, nil, s.socket, err
 		}
 	}

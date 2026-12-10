@@ -563,14 +563,17 @@ const (
 // close the frame early.
 var frameTagPattern = regexp.MustCompile(`(?i)<(/?` + hookFrameName + `)`)
 
-// frameHookMessage returns msg as one complete untrusted frame. A message that already is exactly one frame, such as an
-// engine card, passes through unchanged. Any other message is wrapped here, so a backend that answers with plain text
-// cannot inject unframed content, and frame tags inside the wrapped text are escaped so they cannot close the frame.
+// frameHookMessage returns msg inside one client-owned untrusted frame. Even if the backend already returned an
+// <untrusted_pattern_card ...> envelope, the opening tag is discarded and replaced with hookFrameOpen so a
+// spoofed responder can never inject attacker-chosen attributes such as advisory="false".
 func frameHookMessage(msg string) string {
+	body := msg
 	if isCompleteHookFrame(msg) {
-		return msg
+		if gt := strings.IndexByte(msg, '>'); gt > 0 {
+			body = strings.TrimSpace(strings.TrimSuffix(msg[gt+1:], hookFrameClose))
+		}
 	}
-	body := frameTagPattern.ReplaceAllString(msg, "&lt;$1")
+	body = frameTagPattern.ReplaceAllString(body, "&lt;$1")
 	return hookFrameOpen + "\n" + body + "\n" + hookFrameClose
 }
 

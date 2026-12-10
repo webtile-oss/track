@@ -1,7 +1,10 @@
 package daemon
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -19,6 +22,12 @@ const tokenFileName = "token"
 // tokenBytes is the entropy of a generated token. It is hex-encoded, so the token is 64 characters long.
 const tokenBytes = 32
 
+// nonceBytes is the entropy of a /healthz server-authentication challenge nonce (32 hex chars).
+const nonceBytes = 16
+
+// healthzProofDomain separates /healthz challenge MACs from any other use of the Bearer token.
+const healthzProofDomain = "webtile-track-healthz:"
+
 // A first start creates the token file before writing it, so a concurrent reader can find it empty. The reader
 // retries for at most tokenReadAttempts * tokenReadInterval before it reports the file as malformed.
 const (
@@ -28,6 +37,36 @@ const (
 
 // tokenPattern matches a well-formed token file body: one lowercase hex token.
 var tokenPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// healthzNoncePattern accepts safe URL nonces for /healthz mutual server authentication.
+var healthzNoncePattern = regexp.MustCompile(`^[0-9A-Za-z_-]{16,128}$`)
+
+// healthzProof computes HMAC-SHA256(token, healthzProofDomain+nonce) hex-encoded so a TCP daemon can prove
+// possession of the per-user token to clients without the client ever sending the token first.
+func healthzProof(token, nonce string) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	_, _ = mac.Write([]byte(healthzProofDomain))
+	_, _ = mac.Write([]byte(nonce))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// verifyHealthzProof reports whether proof matches healthzProof(token, nonce) in constant time.
+func verifyHealthzProof(token, nonce, proof string) bool {
+	if token == "" || !healthzNoncePattern.MatchString(nonce) || proof == "" {
+		return false
+	}
+	expected := healthzProof(token, nonce)
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(proof)) == 1
+}
+
+// randomNonce returns a fresh random hex nonce for /healthz server authentication.
+func randomNonce() (string, error) {
+	raw := make([]byte, nonceBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("daemon: generate challenge nonce: %w", err)
+	}
+	return hex.EncodeToString(raw), nil
+}
 
 // errTokenIncomplete reports a token file that does not hold a complete token yet. It is retried while another
 // process is still writing the file.

@@ -125,6 +125,7 @@ func (s *Service) Inspect(ctx context.Context, req model.InspectRequest) (*model
 			return nil, err
 		}
 		for i := range items {
+			items[i].TitleHint = flattenPayload(items[i].TitleHint)
 			items[i].Payload = flattenPayload(items[i].Payload)
 		}
 		res.Quarantine = items

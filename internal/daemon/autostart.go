@@ -297,16 +297,26 @@ func probeEndpoint(ctx context.Context, ep Endpoint, token string) (string, bool
 }
 
 // probeEndpointWithClient reports the version of a live webtile-track daemon at ep. A responder whose health
-// document does not name this binary is not a daemon of ours and is never treated as live.
+// document does not name this binary is not a daemon of ours and is never treated as live. Over TCP with a
+// token, the probe challenges the server with a fresh nonce without sending the token and requires a valid
+// HMAC proof so a port squatter cannot pass the probe or learn the token.
 func probeEndpointWithClient(ctx context.Context, client *http.Client, ep Endpoint, token string) (string, bool) {
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, ep.requestURL(healthzPath), nil)
+	path := healthzPath
+	nonce := ""
+	requireProof := ep.SocketPath == "" && token != ""
+	if requireProof {
+		var err error
+		nonce, err = randomNonce()
+		if err != nil {
+			return "", false
+		}
+		path = healthzPath + "?nonce=" + nonce
+	}
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, ep.requestURL(path), nil)
 	if err != nil {
 		return "", false
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -321,6 +331,9 @@ func probeEndpointWithClient(ctx context.Context, client *http.Client, ep Endpoi
 		return "", false
 	}
 	if !answer.OK || answer.Service != brand.BinaryName {
+		return "", false
+	}
+	if requireProof && !verifyHealthzProof(token, nonce, answer.AuthProof) {
 		return "", false
 	}
 	return answer.Version, true

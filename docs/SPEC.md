@@ -8,7 +8,7 @@ Webtile Track is a local-first, single-binary (`CGO_ENABLED=0` Go) codebase bug-
 
 - **Zero-inference ironclad core:** Every capture, signature extraction, deduplication, staleness check, and tiered lookup runs deterministically in Go with zero required LLM API keys, zero neural runtimes, and zero cloud dependencies.
 - **Optional calling-agent semantic enrichment:** When a coding agent verifies a fix, a single `record` MCP tool call lets the active agent (which already holds the diagnosis in context) enrich the deterministic skeleton with causal `rootCause`, mental `deadEnds`, and generalized `fixPattern` at zero extra API-key cost.
-- **Silent unless useful:** Hooks emit zero bytes on miss. Retrieval enforces a strict relevance cutoff and an honest 3-state verdict (`found`, `none`, `unknown`) so irrelevant cards never pollute agent context.
+- **Silent unless useful:** Hooks emit zero bytes on miss. Retrieval enforces a strict per-card IDF-mass relevance cutoff (`found` vs `none`) and surfaces store/daemon failures explicitly through typed error envelopes (`STORE_UNAVAILABLE`, `DAEMON_UNAVAILABLE`) so irrelevant cards never pollute agent context.
 - **Zero repository pollution by default:** SQLite stores live under `<userDataDir>/webtile/track/repos/<repo-id>.db` keyed by canonical git common-dir (so all git worktrees share one store). Teams opt in to sharing via explicit JSONL export/import.
 - **Unified Webtile suite citizen:** Shares the single Webtile installer (`https://webtile.sh/install`), `catalog.json` (`scrape` :4242, `focus` :4243, `search` :4244, `track` :4245), `setup`/`setup --undo` harness wiring, `0600` Unix-socket + loopback daemon conventions, and MIT licensing.
 
@@ -82,7 +82,7 @@ Every retrieved card is returned inside an explicit untrusted-data framing contr
 - `record` runs the **Programmatic Grounding Gate**:
   1. Scrubs secrets (API keys, bearer tokens, PEM blocks, URL credentials, high-entropy strings) via `internal/safety`.
   2. Screens 7 prompt-injection heuristics; suspicious payloads are quarantined rather than indexed into active recall.
-  3. Verifies cited `files` exist in the repository at `fix_commit` or `HEAD` (flags/drops nonexistent paths).
+  3. Verifies cited `files` exist inside the repository working tree via `os.OpenRoot` (flags/drops nonexistent or escaping paths).
   4. Enforces strict field character/item caps.
   5. Deduplicates on `patch_id` / `fp_app` or explicitly supersedes prior cards (`supersedes`), never leaving silent contradictions.
 
@@ -104,7 +104,7 @@ Every retrieved card is returned inside an explicit untrusted-data framing contr
   1. Daemon-only file ownership; single writer pool (`SetMaxOpenConns(1)`, `_txlock=immediate`) and bounded read pool (max 4).
   2. `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`.
   3. Create parent directory before open; translate SQLite Error 14 (`SQLITE_CANTOPEN`) into actionable diagnostics.
-  4. Refuse WAL on detected network filesystems (fall back to rollback journal or return `STORE_UNAVAILABLE`).
+  4. Refuse WAL on detected network filesystems on Linux (`statfs` magic check; macOS and Windows defer to local-filesystem defaults in v0.1).
   5. `cards` table is authoritative; `cards_fts` (`content=''`, `contentless_delete=1`, `unicode61`) and `cards_tri` (`content=''`, `contentless_delete=1`, `trigram`) are derived and automatically rebuilt if `PRAGMA quick_check` or FTS5 `integrity-check` fails on open.
 
 ### 4.2 Tiered Retrieval & Strict Cutoff
@@ -125,7 +125,7 @@ Lookup executes tiers in order and exits early on authoritative hits:
 
 - Default socket: `$XDG_RUNTIME_DIR/webtile/track/daemon.sock` (fallback `<userCacheDir>/webtile/track/daemon.sock`, `0600` in a `0700` dir).
 - Default listener: Unix socket only (`--listen off`) on Linux and macOS; loopback TCP (`127.0.0.1:4245`) on Windows.
-- Authentication & DNS-rebinding: `Host` and `Origin` allowlist validation; **all** TCP listeners (including loopback `127.0.0.1:4245`) require Bearer authentication on `/v1/*` and `/mcp` using an explicit `--auth-token`/`WEBTILE_TRACK_AUTH_TOKEN` or an auto-generated `0600` per-user token at `<userDataDir>/webtile/track/token`. Non-loopback TCP refuses to start without an explicit token. Unix socket connections are authenticated by `0600` OS socket permissions.
+- Authentication & DNS-rebinding: `Host` and `Origin` allowlist validation; **all** TCP listeners (including loopback `127.0.0.1:4245`) require Bearer authentication on `/v1/*` and `/mcp` using an explicit `--auth-token`/`WEBTILE_TRACK_AUTH_TOKEN` or an auto-generated `0600` per-user token at `<userDataDir>/webtile/track/token`, plus mutual server authentication via `HMAC-SHA256` challenge-response on `GET /healthz?nonce=...` before clients send any token or payload. Non-loopback TCP refuses to start without an explicit token. Unix socket connections are authenticated by `0600` OS socket permissions.
 - Lifecycle: file-locked detached autostart, 30-minute idle shutdown, graceful drain, and automatic reconnect + keepalive from stdio MCP proxies.
 - HTTP endpoints: `GET /healthz` (`service: "webtile-track"`), `POST /v1/lookup`, `POST /v1/record`, `POST /v1/feedback`, `POST /v1/inspect`, `POST /v1/precheck`, `POST /v1/hook/event`, `POST /v1/mine`, `POST /v1/export`, `POST /v1/import`, `GET|POST /v1/status`, `POST /v1/shutdown`, and Streamable HTTP MCP on `/mcp`.
 
@@ -135,7 +135,7 @@ Server identity: `webtile-track` (`Webtile Track`), using `github.com/modelconte
 
 | Tool | Purpose |
 | --- | --- |
-| `lookup` | Query by error output, diagnostics, symptom text, file, or symbol. Returns 3-state `status` (`found \| none \| unknown`) + 1–3 compact Pattern Cards. |
+| `lookup` | Query by error output, `diag_code`, symptom text, file, or symbol. Returns `status` (`found \| none`) + 1–3 compact Pattern Cards, or a typed error envelope if the store/daemon is unavailable. |
 | `record` | Save or supersede a verified Pattern Card (runs secret scrubbing, full-field injection quarantine, file-anchor validation, cap enforcement, and `patch_id` dedup). |
 | `feedback` | Record `worked`, `failed`, `stale`, or `did_not_apply` outcome for a card ID (updates smoothed Wilson confidence and freshness immediately). |
 | `inspect` | Inspect one card's full provenance/outcomes (`id`), list unrefined `draft` episodes (`mode: "drafts"`), view store statistics (`mode: "stats"`), or inspect quarantined entries (`mode: "quarantine"`, `advisory: true`). |
@@ -170,6 +170,7 @@ Subcommands: `mcp`, `serve`, `stop`, `status`, `doctor`, `hook`, `lookup`, `reco
 ## 7. Verification & Quality Gates
 
 Every release must pass:
+
 1. `make check` (`fmt-check`, `tidy-check`, `check-libc-pin`, `vet`, `golangci-lint`, `go test -race ./...`, `CGO_ENABLED=0` static build).
 2. `make test-stress` (`go test -race -count=5 ./...`).
 3. `make vet-cross` (`windows/amd64`, `darwin/arm64`, `linux/arm64`).

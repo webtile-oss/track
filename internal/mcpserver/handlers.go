@@ -1,0 +1,230 @@
+package mcpserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"runtime/debug"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/webtile-oss/track/internal/config"
+	"github.com/webtile-oss/track/internal/model"
+	"github.com/webtile-oss/track/internal/terr"
+)
+
+// toolTimeout bounds one backend call made on behalf of an MCP tool.
+const toolTimeout = config.DefaultRequestTimeout
+
+// internalMessage is the sanitized message returned for unexpected failures and recovered panics.
+const internalMessage = "internal error"
+
+// errNilBackend reports a server built without a backend. Tools fail closed instead of panicking.
+var errNilBackend = errors.New("mcpserver: nil backend")
+
+// toolFunc runs one MCP tool with its raw JSON arguments. It returns a JSON-serializable envelope sent
+// as the tool's text content, or an error. Typed terr errors keep their code and message; any other
+// error becomes INTERNAL_ERROR.
+type toolFunc func(ctx context.Context, arguments json.RawMessage) (any, error)
+
+// failureEnvelope is the minified JSON payload of an isError tool result.
+type failureEnvelope struct {
+	Success bool      `json:"success"`
+	Code    terr.Code `json:"code"`
+	Error   string    `json:"error"`
+}
+
+// lookupCall returns the toolFunc for lookup.
+func lookupCall(backend model.Backend) toolFunc {
+	return func(ctx context.Context, arguments json.RawMessage) (any, error) {
+		var args lookupArgs
+		if err := decodeArgs(arguments, &args); err != nil {
+			return nil, err
+		}
+		if err := args.validate(); err != nil {
+			return nil, err
+		}
+		if backend == nil {
+			return nil, errNilBackend
+		}
+		ctx, cancel := context.WithTimeout(ctx, toolTimeout)
+		defer cancel()
+		res, err := backend.Lookup(ctx, args.request())
+		return resultOrError(toolLookup, res, err)
+	}
+}
+
+// recordCall returns the toolFunc for record.
+func recordCall(backend model.Backend) toolFunc {
+	return func(ctx context.Context, arguments json.RawMessage) (any, error) {
+		var args recordArgs
+		if err := decodeArgs(arguments, &args); err != nil {
+			return nil, err
+		}
+		if err := args.validate(); err != nil {
+			return nil, err
+		}
+		if backend == nil {
+			return nil, errNilBackend
+		}
+		ctx, cancel := context.WithTimeout(ctx, toolTimeout)
+		defer cancel()
+		res, err := backend.Record(ctx, args.request())
+		return resultOrError(toolRecord, res, err)
+	}
+}
+
+// feedbackCall returns the toolFunc for feedback.
+func feedbackCall(backend model.Backend) toolFunc {
+	return func(ctx context.Context, arguments json.RawMessage) (any, error) {
+		var args feedbackArgs
+		if err := decodeArgs(arguments, &args); err != nil {
+			return nil, err
+		}
+		if err := args.validate(); err != nil {
+			return nil, err
+		}
+		if backend == nil {
+			return nil, errNilBackend
+		}
+		ctx, cancel := context.WithTimeout(ctx, toolTimeout)
+		defer cancel()
+		res, err := backend.Feedback(ctx, args.request())
+		return resultOrError(toolFeedback, res, err)
+	}
+}
+
+// inspectCall returns the toolFunc for inspect.
+func inspectCall(backend model.Backend) toolFunc {
+	return func(ctx context.Context, arguments json.RawMessage) (any, error) {
+		var args inspectArgs
+		if err := decodeArgs(arguments, &args); err != nil {
+			return nil, err
+		}
+		if err := args.validate(); err != nil {
+			return nil, err
+		}
+		if backend == nil {
+			return nil, errNilBackend
+		}
+		ctx, cancel := context.WithTimeout(ctx, toolTimeout)
+		defer cancel()
+		res, err := backend.Inspect(ctx, args.request())
+		return resultOrError(toolInspect, res, err)
+	}
+}
+
+// precheckCall returns the toolFunc for precheck.
+func precheckCall(backend model.Backend) toolFunc {
+	return func(ctx context.Context, arguments json.RawMessage) (any, error) {
+		var args precheckArgs
+		if err := decodeArgs(arguments, &args); err != nil {
+			return nil, err
+		}
+		if err := args.validate(); err != nil {
+			return nil, err
+		}
+		if backend == nil {
+			return nil, errNilBackend
+		}
+		ctx, cancel := context.WithTimeout(ctx, toolTimeout)
+		defer cancel()
+		res, err := backend.Precheck(ctx, args.request())
+		return resultOrError(toolPrecheck, res, err)
+	}
+}
+
+// resultOrError passes a backend error through and rejects a nil result from a successful call.
+func resultOrError[T any](tool string, res *T, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, fmt.Errorf("mcpserver: backend returned nil %s result", tool)
+	}
+	return res, nil
+}
+
+// toolHandler adapts run to an mcp.ToolHandler. Every failure, including a recovered panic, becomes an
+// isError result rather than a JSON-RPC protocol error. The first successful result also carries the
+// session notice when notice produces one.
+func toolHandler(tool string, run toolFunc, logger *slog.Logger, notice *sessionNotice) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		result := invoke(ctx, logger, tool, run, req.Params.Arguments)
+		if !result.IsError {
+			if text := notice.take(); text != "" {
+				result.Content = append(result.Content, &mcp.TextContent{Text: text})
+			}
+		}
+		return result, nil
+	}
+}
+
+// invoke runs one toolFunc with panic recovery, error mapping, and unescaped minified JSON encoding.
+func invoke(ctx context.Context, logger *slog.Logger, tool string, run toolFunc, arguments json.RawMessage) (result *mcp.CallToolResult) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.ErrorContext(ctx, "mcp tool panicked", "tool", tool, "panic", r, "stack", string(debug.Stack()))
+			result = failure(terr.CodeInternal, internalMessage)
+		}
+	}()
+	envelope, err := run(ctx, arguments)
+	if err != nil {
+		code, msg := toolError(ctx, logger, tool, err)
+		return failure(code, msg)
+	}
+	body, err := marshalText(envelope)
+	if err != nil {
+		logger.ErrorContext(ctx, "mcp tool failed to marshal result", "tool", tool, "err", err)
+		return failure(terr.CodeInternal, internalMessage)
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(body)}}}
+}
+
+// toolError maps err to a wire code and a client-safe message. Typed terr errors keep their code and
+// message, except INTERNAL_ERROR, which is sanitized. Deadlines map to TIMEOUT. Everything else, including
+// client cancellation, maps to INTERNAL_ERROR and is logged for operators.
+func toolError(ctx context.Context, logger *slog.Logger, tool string, err error) (terr.Code, string) {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		logger.DebugContext(ctx, "mcp tool call canceled", "tool", tool, "cause", context.Cause(ctx), "error", err)
+		return terr.CodeInternal, internalMessage
+	}
+	if te, ok := errors.AsType[*terr.Error](err); ok {
+		if te.Code == terr.CodeInternal {
+			logger.ErrorContext(ctx, "mcp tool internal error", "tool", tool, "err", err)
+			return terr.CodeInternal, internalMessage
+		}
+		return te.Code, te.Message
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return terr.CodeTimeout, "request timed out"
+	}
+	logger.ErrorContext(ctx, "mcp tool failed", "tool", tool, "err", err)
+	return terr.CodeInternal, internalMessage
+}
+
+// failure formats code and msg as an isError CallToolResult with the Webtile failure envelope.
+func failure(code terr.Code, msg string) *mcp.CallToolResult {
+	body, err := marshalText(failureEnvelope{Success: false, Code: code, Error: msg})
+	if err != nil {
+		body = []byte(`{"success":false,"code":"INTERNAL_ERROR","error":"internal error"}`)
+	}
+	return &mcp.CallToolResult{
+		IsError: true,
+		Content: []mcp.Content{&mcp.TextContent{Text: string(body)}},
+	}
+}
+
+// marshalText encodes v as minified JSON without HTML escaping (<, >, & remain literal for models).
+func marshalText(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}

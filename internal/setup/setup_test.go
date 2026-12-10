@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -89,4 +90,58 @@ func TestSetupInteractiveDeclineChangesNothing(t *testing.T) {
 	if ts.fake.mutations() != 0 {
 		t.Fatalf("declined setup performed %d mutations, want 0", ts.fake.mutations())
 	}
+}
+
+func TestSetupGrokCLIAndCursorFallbackAlias(t *testing.T) {
+	t.Parallel()
+
+	t.Run("grok CLI on PATH via --harness grok and cursor alias deduplication", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t, "grok")
+		code, out, errOut := ts.runSetup(t, Options{Yes: true, Harness: "grok,cursor", UpdateCheck: "off"})
+		if code != ExitOK {
+			t.Fatalf("apply exit = %d, stdout=%q stderr=%q", code, out, errOut)
+		}
+		if !ts.fake.has("grok", setupServerName) {
+			t.Fatalf("expected grok CLI to register %s", setupServerName)
+		}
+		if ts.fake.mutations() != 1 {
+			t.Fatalf("grok,cursor mutations = %d, want 1 (deduplicated)", ts.fake.mutations())
+		}
+		code, _, errOut = ts.runSetup(t, Options{Yes: true, Undo: true, Harness: "grok"})
+		if code != ExitOK {
+			t.Fatalf("undo exit = %d, stderr=%q", code, errOut)
+		}
+		if ts.fake.has("grok", setupServerName) {
+			t.Fatalf("undo left %s registered in grok", setupServerName)
+		}
+	})
+
+	t.Run("cursor fallback when grok CLI is absent via --harness cursor and --harness grok", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t) // grok is NOT on PATH
+		cursorDir := filepath.Join(ts.home, ".cursor")
+		if err := os.MkdirAll(cursorDir, 0o700); err != nil {
+			t.Fatalf("mkdir .cursor: %v", err)
+		}
+		code, out, errOut := ts.runSetup(t, Options{Yes: true, Harness: "cursor", UpdateCheck: "off"})
+		if code != ExitOK {
+			t.Fatalf("cursor fallback apply exit = %d, stdout=%q stderr=%q", code, out, errOut)
+		}
+		mcpPath := filepath.Join(cursorDir, "mcp.json")
+		doc := readTestJSON(t, mcpPath)
+		servers, _ := doc["mcpServers"].(map[string]any)
+		if _, ok := servers[setupServerName]; !ok {
+			t.Fatalf("cursor mcp.json missing %s: %v", setupServerName, doc)
+		}
+		code, _, errOut = ts.runSetup(t, Options{Yes: true, Undo: true, Harness: "grok"})
+		if code != ExitOK {
+			t.Fatalf("grok-alias undo of cursor mcp.json exit = %d, stderr=%q", code, errOut)
+		}
+		doc = readTestJSON(t, mcpPath)
+		servers, _ = doc["mcpServers"].(map[string]any)
+		if _, ok := servers[setupServerName]; ok {
+			t.Fatalf("undo left %s in cursor mcp.json: %v", setupServerName, doc)
+		}
+	})
 }

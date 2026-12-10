@@ -19,16 +19,20 @@ import (
 
 // setupTool describes how setup connects one coding agent harness.
 type setupTool struct {
-	// name is the --harness value that selects this tool.
+	// name is the canonical --harness value that selects this tool.
 	name string
+	// aliases lists additional accepted --harness values that map to this tool (for suite compatibility, e.g. cursor -> grok).
+	aliases []string
 	// label is the human-readable name printed in setup output.
 	label string
 	// bin is the executable searched on PATH. File-based harnesses (fileConfig) do not use it.
 	bin string
 	// skillDir is the relative skills directory for this harness. Empty means setup writes no skill for it.
 	skillDir string
-	// fileConfig marks a harness whose MCP server list is a JSON file rather than a CLI.
+	// fileConfig marks a harness whose MCP server list is always a JSON file rather than a CLI.
 	fileConfig bool
+	// cursorFallback enables falling back to ~/.cursor/mcp.json when bin is not on PATH.
+	cursorFallback bool
 	// addArgs builds the arguments that register the webtile-track MCP server.
 	addArgs func(command string) []string
 	// checkArgs reads the harness's current MCP registrations.
@@ -57,6 +61,11 @@ type setupPresence struct {
 	registered bool
 	// otherScope names another scope holding webtile-track, or "".
 	otherScope string
+}
+
+// matches reports whether name matches t's canonical harness identifier or any of its aliases.
+func (t setupTool) matches(name string) bool {
+	return t.name == name || slices.Contains(t.aliases, name)
 }
 
 // setupTools lists all supported harnesses in canonical order.
@@ -93,10 +102,20 @@ var setupTools = []setupTool{
 		next:        "start a new Codex session",
 	},
 	{
-		name:       "cursor",
-		label:      "Cursor (~/.cursor/mcp.json)",
-		fileConfig: true,
-		next:       "restart Cursor",
+		name:     "grok",
+		aliases:  []string{"cursor"},
+		label:    "Grok Build / Cursor (grok, ~/.cursor/mcp.json)",
+		bin:      "grok",
+		skillDir: agentsSkillsDir,
+		addArgs: func(command string) []string {
+			return []string{"mcp", "add", setupServerName, "--", command, setupMCPArg}
+		},
+		checkArgs:      []string{"mcp", "list", "--json"},
+		present:        jsonPresent,
+		listName:       "server list",
+		removeArgs:     []string{"mcp", "remove", setupServerName},
+		cursorFallback: true,
+		next:           "restart Grok Build / Cursor",
 	},
 	{
 		name:     "pi",

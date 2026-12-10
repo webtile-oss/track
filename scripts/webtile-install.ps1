@@ -12,6 +12,7 @@ param(
     [switch]$NoSetup,
     [switch]$Yes,
     [string]$Harness = '',
+    [string]$Hooks = '',
     [string]$UpdateCheck = '',
     [switch]$DryRun,
     [switch]$AllowRoot,
@@ -58,7 +59,17 @@ param(
     )
 
     function Show-WebtileUsage {
-        Write-Output 'Usage: webtile-install.ps1 [-List] [-Products <csv|all>] [-All] [-Uninstall <csv|all>] [-Dir <path>] [-NoSetup] [-Yes] [-Harness <csv>] [-UpdateCheck <on|off>] [-DryRun] [-AllowRoot] [-NoModifyPath]'
+        Write-Output 'Usage: webtile-install.ps1 [-List] [-Products <csv|all>] [-All] [-Uninstall <csv|all>] [-Dir <path>] [-NoSetup] [-Yes] [-Harness <csv>] [-Hooks <on|off>] [-UpdateCheck <on|off>] [-DryRun] [-AllowRoot] [-NoModifyPath]'
+    }
+
+    function Test-WebtileSupportsHooks([string]$BinPath) {
+        try {
+            $helpText = (& $BinPath setup --help 2>&1 | Out-String)
+            return $helpText -match '(?m)(^|\s)--?hooks(\s|=|$)'
+        }
+        catch {
+            return $false
+        }
     }
 
     function Show-WebtileCatalog {
@@ -445,6 +456,10 @@ param(
             }
         }
         else {
+            $hooksOpt = $Opts.Hooks
+            if (-not [string]::IsNullOrEmpty($hooksOpt) -and $hooksOpt -notin @('on', 'off')) {
+                throw "-Hooks must be on or off (got: $hooksOpt)"
+            }
             $setupArgs = @('setup')
             if (-not [string]::IsNullOrEmpty($harness)) { $setupArgs += @('--harness', $harness) }
             if (-not [string]::IsNullOrEmpty($Opts.UpdateCheck)) { $setupArgs += @('--update-check=' + $Opts.UpdateCheck) }
@@ -452,12 +467,31 @@ param(
 
             if (-not $yesFlag -and (Test-WebtileInteractive)) {
                 foreach ($entry in $installedPaths) {
-                    & $entry.Path @($setupArgs + '--dry-run')
+                    $previewArgs = @($setupArgs + '--dry-run')
+                    if (-not [string]::IsNullOrEmpty($hooksOpt) -and (Test-WebtileSupportsHooks $entry.Path)) {
+                        $previewArgs += ('--hooks=' + $hooksOpt)
+                    }
+                    & $entry.Path @previewArgs
                 }
                 $applyAns = Read-Host 'Apply setup for all installed Webtile tools? [Y/n]'
                 if ($applyAns -notin @('', 'y', 'Y', 'yes', 'YES', 'Yes')) {
                     Write-Output 'setup skipped; nothing changed in agent configs'
                     return
+                }
+                if ([string]::IsNullOrEmpty($hooksOpt)) {
+                    $anyHooks = $false
+                    foreach ($entry in $installedPaths) {
+                        if (Test-WebtileSupportsHooks $entry.Path) { $anyHooks = $true; break }
+                    }
+                    if ($anyHooks) {
+                        $hooksAns = Read-Host 'Wire silent agent hooks for products that support them? [y/N]'
+                        if ($hooksAns -in @('y', 'Y', 'yes', 'YES', 'Yes')) {
+                            $hooksOpt = 'on'
+                        }
+                        else {
+                            $hooksOpt = 'off'
+                        }
+                    }
                 }
                 if ([string]::IsNullOrEmpty($Opts.UpdateCheck)) {
                     $ucAns = Read-Host 'Enable opt-in daily release checks? [y/N]'
@@ -471,11 +505,18 @@ param(
                 $setupArgs += '--yes'
             }
             elseif ($yesFlag) {
+                if ([string]::IsNullOrEmpty($Opts.UpdateCheck)) {
+                    $setupArgs += '--update-check=off'
+                }
                 $setupArgs += '--yes'
             }
 
             foreach ($entry in $installedPaths) {
-                & $entry.Path @setupArgs
+                $callArgs = @($setupArgs)
+                if (-not [string]::IsNullOrEmpty($hooksOpt) -and (Test-WebtileSupportsHooks $entry.Path)) {
+                    $callArgs += ('--hooks=' + $hooksOpt)
+                }
+                & $entry.Path @callArgs
                 $setupStatus = $LASTEXITCODE
                 if ($setupStatus -ne 0 -and $overallStatus -eq 0) {
                     $overallStatus = $setupStatus
@@ -501,6 +542,7 @@ param(
     NoSetup      = $NoSetup.IsPresent
     Yes          = $Yes.IsPresent
     Harness      = $Harness
+    Hooks        = $Hooks
     UpdateCheck  = $UpdateCheck
     DryRun       = $DryRun.IsPresent
     AllowRoot    = $AllowRoot.IsPresent

@@ -61,13 +61,17 @@ sha256_file() {
   fi
 }
 
-# write_stub writes a stand-in webtile-track. It carries the module marker install.sh checks for, and it records
-# every "setup" invocation (with its arguments) in $SETUP_LOG.
+# write_stub writes a stand-in webtile-track. It carries the module marker install.sh checks for, advertises
+# -hooks in "setup --help", and records every real "setup" invocation (with its arguments) in $SETUP_LOG.
 write_stub() {
   cat > "$1" <<'EOF'
 #!/bin/sh
 # github.com/webtile-oss/track install test stub
 if [ "${1:-}" = setup ]; then
+  if [ "${2:-}" = --help ] || [ "${2:-}" = -h ]; then
+    printf 'Usage:\n  webtile-track setup [flags]\n\nFlags:\n  -hooks string\n\twire silent hooks\n'
+    exit 0
+  fi
   printf 'setup' >> "$SETUP_LOG"
   for stub_arg in "$@"; do
     if [ "$stub_arg" != setup ]; then
@@ -81,6 +85,30 @@ EOF
   chmod 755 "$1"
 }
 
+# write_scrape_stub writes a stand-in webtile-scrape that does NOT advertise -hooks in "setup --help",
+# verifying that unified --hooks forwarding skips products without hook support.
+write_scrape_stub() {
+  cat > "$1" <<'EOF'
+#!/bin/sh
+# github.com/webtile-oss/scrape install test stub
+if [ "${1:-}" = setup ]; then
+  if [ "${2:-}" = --help ] || [ "${2:-}" = -h ]; then
+    printf 'Usage:\n  webtile-scrape setup [flags]\n\nFlags:\n  -yes\n\tapply without prompting\n'
+    exit 0
+  fi
+  printf 'scrape-setup' >> "$SETUP_LOG"
+  for stub_arg in "$@"; do
+    if [ "$stub_arg" != setup ]; then
+      printf ' %s' "$stub_arg" >> "$SETUP_LOG"
+    fi
+  done
+  printf '\n' >> "$SETUP_LOG"
+fi
+printf 'webtile-scrape %s\n' "$VERSION_TAG"
+EOF
+  chmod 755 "$1"
+}
+
 SETUP_LOG="$WORK/setup.log"
 export SETUP_LOG
 VERSION_TAG="$VER"
@@ -88,10 +116,16 @@ export VERSION_TAG
 
 # Release layout: the archive and checksums.txt sit at the root of SERVE, as a BASE_URL release would.
 SERVE="$WORK/serve"
+SCRAPE_ASSET="webtile-scrape_${VER}_${OS}_${ARCH}.tar.gz"
 mkdir -p "$SERVE" "$WORK/stage"
 write_stub "$WORK/stage/webtile-track"
+write_scrape_stub "$WORK/stage/webtile-scrape"
 tar -czf "$SERVE/$ASSET" -C "$WORK/stage" webtile-track
-printf '%s  %s\n' "$(sha256_file "$SERVE/$ASSET")" "$ASSET" > "$SERVE/checksums.txt"
+tar -czf "$SERVE/$SCRAPE_ASSET" -C "$WORK/stage" webtile-scrape
+{
+  printf '%s  %s\n' "$(sha256_file "$SERVE/$ASSET")" "$ASSET"
+  printf '%s  %s\n' "$(sha256_file "$SERVE/$SCRAPE_ASSET")" "$SCRAPE_ASSET"
+} > "$SERVE/checksums.txt"
 
 # A second release directory whose checksum is wrong, to exercise the mismatch refusal.
 BAD="$WORK/bad"
@@ -246,5 +280,21 @@ env HOME="$WORK/home" sh "$UNIFIED" --uninstall track --dir "$WORK/bin-u-rm" --y
 [ ! -e "$WORK/bin-u-rm/webtile-track" ] || fail "--uninstall track left the binary"
 grep -qFx 'setup --undo --yes' "$SETUP_LOG" || fail "--uninstall did not run setup --undo: $(cat "$SETUP_LOG")"
 pass "--uninstall track runs setup --undo and removes the binary"
+
+if sh "$UNIFIED" --products track --yes --hooks bogus --dry-run > "$WORK/out.log" 2>&1; then
+  fail "unified accepted an invalid --hooks value"
+fi
+grep -qF -- '--hooks must be on or off' "$WORK/out.log" || fail "invalid --hooks message missing"
+pass "unified rejects an invalid --hooks value"
+
+: > "$SETUP_LOG"
+env VERSION="$VER" BASE_URL="$BASE/serve" HOME="$WORK/home" \
+  sh "$UNIFIED" --products scrape,track --dir "$WORK/bin-u-multi" --no-modify-path --yes --hooks on --harness grok \
+  > "$WORK/out.log" 2>&1 || fail "unified multi-product scrape,track --hooks on failed"
+grep -qFx 'scrape-setup --yes --harness grok --update-check=off' "$SETUP_LOG" \
+  || fail "scrape should not receive --hooks: $(cat "$SETUP_LOG")"
+grep -qFx 'setup --yes --harness grok --update-check=off --hooks=on' "$SETUP_LOG" \
+  || fail "track should receive --hooks=on and D6 --update-check=off: $(cat "$SETUP_LOG")"
+pass "multi-product --hooks on forwards --hooks=on only to products that support it"
 
 printf 'install_test: all checks passed\n'

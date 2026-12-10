@@ -71,6 +71,8 @@ func (f *fakeHarness) run(_ context.Context, _, bin string, args []string) (Comm
 		return f.claude(args), nil
 	case "codex":
 		return f.codex(args), nil
+	case "grok":
+		return f.jsonCLI("grok", args, false), nil
 	case "pi":
 		return f.pi(args), nil
 	case "opencode":

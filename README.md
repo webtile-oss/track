@@ -77,7 +77,7 @@ Installer options: `PRODUCTS`, `VERSION`, `VERSION_TRACK`, `INSTALL_DIR`, `BASE_
 webtile-track setup
 ```
 
-Setup registers the product-scoped `webtile-track` MCP server, its `SKILL.md`, and silent-unless-hit hooks at user scope in Claude Code, Codex CLI, Cursor (`~/.cursor/mcp.json`), Pi, and opencode without overwriting sibling Webtile tools (`webtile-scrape`, `webtile-focus`, `webtile-search`). Use `--harness claude,codex` to limit targets, `--dry-run` to preview, `--yes` to accept without prompting, and `--undo` to remove what setup added.
+Setup registers the product-scoped `webtile-track` MCP server, its `SKILL.md`, and optional silent-unless-hit hooks at user scope in Claude Code, Codex CLI, Grok Build / Cursor (`grok` CLI with `~/.cursor/mcp.json` fallback), Pi, and opencode without overwriting sibling Webtile tools (`webtile-scrape`, `webtile-focus`, `webtile-search`). Use `--harness claude,codex,grok` (both `grok` and `cursor` are accepted) to limit targets, `--hooks on|off` to control hook wiring, `--dry-run` to preview, `--yes` to accept without prompting, and `--undo` to remove what setup added.
 
 <details>
 <summary>Register by hand</summary>
@@ -85,6 +85,7 @@ Setup registers the product-scoped `webtile-track` MCP server, its `SKILL.md`, a
 ```sh
 claude mcp add --scope user webtile-track -- webtile-track mcp
 codex mcp add webtile-track -- webtile-track mcp
+grok mcp add webtile-track -- webtile-track mcp
 pi mcp add webtile-track -- webtile-track mcp
 opencode mcp add webtile-track --global -- webtile-track mcp
 ```

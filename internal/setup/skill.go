@@ -157,14 +157,18 @@ func (r setupRun) userSkillInstalled(tool setupTool) bool {
 	return err == nil && file.state == skillManaged
 }
 
-// toolInstalled reports whether tool's CLI is on PATH. File-based harnesses have no CLI and count as installed
-// only when their configuration folder exists.
+// toolInstalled reports whether tool's CLI is on PATH, or for Cursor-fallback harnesses whether ~/.cursor exists.
 func (r setupRun) toolInstalled(tool setupTool) bool {
 	if tool.fileConfig {
 		return cursorInstalled(r.env.Home)
 	}
-	_, err := r.env.lookPath(tool.bin)
-	return err == nil
+	if _, err := r.env.lookPath(tool.bin); err == nil {
+		return true
+	}
+	if tool.cursorFallback {
+		return cursorInstalled(r.env.Home)
+	}
+	return false
 }
 
 // planSkill decides whether to write, rewrite, remove, skip, or leave untouched the SKILL.md at t.path.

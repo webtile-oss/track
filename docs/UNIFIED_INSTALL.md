@@ -27,7 +27,7 @@ When run in a terminal without `--products` (`-Products`):
 2. The user selects one or more products by number, product ID (`track`, `focus,track`), or `all`.
 3. Each selected release archive is downloaded over HTTPS and verified against its unique SHA-256 entry in `checksums.txt` before extraction.
 4. `PATH` is updated at most once after all selected binaries are installed into `INSTALL_DIR` (`~/.local/bin` on POSIX, `%LOCALAPPDATA%\Programs\webtile` on Windows).
-5. Across multiple installed products, the installer runs `<binary> setup --dry-run` for each binary to show one combined plan, asks **once** to apply setup, asks **once** about the opt-in daily release check (`[y/N]`, default off per D6), and then runs `<binary> setup --yes --update-check=<on|off>` per binary.
+5. Across multiple installed products, the installer runs `<binary> setup --dry-run` for each binary to show one combined plan, asks **once** to apply setup, asks **once** about wiring silent agent hooks if any selected product supports `--hooks` (`[y/N]`), asks **once** about the opt-in daily release check (`[y/N]`, default off per D6), and then runs `<binary> setup --yes --update-check=<on|off>` (plus `--hooks=<on|off>` only for products whose `setup --help` advertises `--hooks`).
 
 ---
 
@@ -63,9 +63,10 @@ curl -fsSL https://webtile.sh/install | sh -s -- --uninstall track --yes
 | `--no-setup` | Installs binaries only; skips `<binary> setup`. |
 | `--dry-run` | Previews install, uninstall, or setup without modifying files or downloading archives. |
 | `--yes` | Applies changes without prompting. Does **not** silently enable daily update checks (D6). |
+| `--hooks <on\|off>` | Selectively forwards `--hooks=<on\|off>` only to products whose `setup --help` advertises `-hooks`/`--hooks` (such as `webtile-track`), skipping products without hook support cleanly. |
 | `--update-check <on\|off>` | Explicitly enables or disables opt-in daily release checks. |
 | `--add-to-path` / `--no-modify-path` | Controls login shell profile `PATH` updates. |
-| `--harness <csv>` / `--allow-root` | Forwarded to `<binary> setup`. |
+| `--harness <csv>` / `--allow-root` | Forwarded to `<binary> setup` (`webtile-track` accepts both `grok` and `cursor` for multi-product compatibility). |
 
 ---
 

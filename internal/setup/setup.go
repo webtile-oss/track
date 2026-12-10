@@ -239,11 +239,13 @@ type HarnessStatus struct {
 	Err error
 }
 
-// ValidHarnesses returns a fresh slice of supported --harness values in canonical order.
+// ValidHarnesses returns a fresh slice of supported --harness values in canonical order, including compatibility
+// aliases (such as "cursor" alongside "grok") so unified multi-product installs work with either name.
 func ValidHarnesses() []string {
-	names := make([]string, len(setupTools))
-	for i, tool := range setupTools {
-		names[i] = tool.name
+	names := make([]string, 0, len(setupTools)+1)
+	for _, tool := range setupTools {
+		names = append(names, tool.name)
+		names = append(names, tool.aliases...)
 	}
 	return names
 }
@@ -277,6 +279,9 @@ func (r setupRun) checkHarness(ctx context.Context, tool setupTool, isolatedErr 
 
 	bin, err := r.env.lookPath(tool.bin)
 	if err != nil {
+		if tool.cursorFallback {
+			return r.checkCursorHarness(st)
+		}
 		st.Detail = "not installed"
 		return st
 	}
@@ -617,16 +622,17 @@ func selectSetupTools(list string) ([]setupTool, error) {
 	wanted := make(map[string]bool)
 	for raw := range strings.SplitSeq(list, ",") {
 		name := strings.TrimSpace(raw)
-		known := false
+		matched := ""
 		for _, tool := range setupTools {
-			if tool.name == name {
-				known = true
+			if tool.matches(name) {
+				matched = tool.name
+				break
 			}
 		}
-		if !known {
+		if matched == "" {
 			return nil, fmt.Errorf("unknown harness %q (expected %s)", name, strings.Join(ValidHarnesses(), ", "))
 		}
-		wanted[name] = true
+		wanted[matched] = true
 	}
 	var selected []setupTool
 	for _, tool := range setupTools {
@@ -685,6 +691,9 @@ func (r setupRun) planTool(ctx context.Context, tool setupTool) setupPlan {
 	}
 	bin, err := r.env.lookPath(tool.bin)
 	if err != nil {
+		if tool.cursorFallback {
+			return r.planCursor(tool)
+		}
 		return setupPlan{label: tool.label, state: setupSkipped, detail: tool.bin + " is not on PATH"}
 	}
 	if r.dry {

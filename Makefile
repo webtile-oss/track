@@ -7,7 +7,9 @@ COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X $(MODULE)/internal/version.Version=$(VERSION) -X $(MODULE)/internal/version.Commit=$(COMMIT) -X $(MODULE)/internal/version.Date=$(DATE)
 ALLOWED_LICENSES := MIT,BSD-2-Clause,BSD-3-Clause,Apache-2.0,ISC,Unlicense
-GOVULNCHECK ?= govulncheck
+# modernc.org/mathutil@v1.7.1 ships a verbatim BSD-3-Clause LICENSE that go-licenses v1.6.0 fails to classify automatically.
+GO_LICENSES_IGNORE := --ignore modernc.org/mathutil
+GOVULNCHECK ?= go run golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
 .PHONY: build test test-race test-stress test-fuzz check-install check-libc-pin bench lint vet vet-cross fmt fmt-check tidy-check vuln check-licenses clean check
 
@@ -62,7 +64,7 @@ vuln:
 	$(GOVULNCHECK) ./...
 
 check-licenses:
-	go run github.com/google/go-licenses@v1.6.0 check ./cmd/webtile-track --allowed_licenses=$(ALLOWED_LICENSES)
+	go run github.com/google/go-licenses@v1.6.0 check ./cmd/webtile-track --allowed_licenses=$(ALLOWED_LICENSES) $(GO_LICENSES_IGNORE)
 
 clean:
 	rm -f $(BIN)

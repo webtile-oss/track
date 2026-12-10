@@ -7,6 +7,7 @@ import (
 	"github.com/webtile-oss/track/cmd/webtile-track/cli"
 	"github.com/webtile-oss/track/internal/config"
 	"github.com/webtile-oss/track/internal/engine"
+	"github.com/webtile-oss/track/internal/eval"
 	"github.com/webtile-oss/track/internal/model"
 )
 
@@ -19,5 +20,6 @@ func defaultDeps() cli.Deps {
 		NewLocalBackend: func(cfg config.Config) (model.Backend, error) {
 			return engine.NewService(cfg), nil
 		},
+		RunEval: eval.Run,
 	}
 }

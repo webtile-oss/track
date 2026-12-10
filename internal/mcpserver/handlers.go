@@ -97,6 +97,14 @@ func feedbackCall(backend model.Backend) toolFunc {
 	}
 }
 
+// inspectEnvelope is the body of a successful inspect result. Every inspect result, including quarantined inputs that
+// the server returns verbatim, is advisory data that the server never executes, so the flags are always present.
+type inspectEnvelope struct {
+	Advisory         bool `json:"advisory"`
+	ExecutedByServer bool `json:"executed_by_server"`
+	*model.InspectResponse
+}
+
 // inspectCall returns the toolFunc for inspect.
 func inspectCall(backend model.Backend) toolFunc {
 	return func(ctx context.Context, arguments json.RawMessage) (any, error) {
@@ -113,7 +121,10 @@ func inspectCall(backend model.Backend) toolFunc {
 		ctx, cancel := context.WithTimeout(ctx, toolTimeout)
 		defer cancel()
 		res, err := backend.Inspect(ctx, args.request())
-		return resultOrError(toolInspect, res, err)
+		if err != nil || res == nil {
+			return resultOrError(toolInspect, res, err)
+		}
+		return inspectEnvelope{Advisory: true, ExecutedByServer: false, InspectResponse: res}, nil
 	}
 }
 

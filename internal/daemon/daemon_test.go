@@ -153,10 +153,11 @@ func TestClientDaemonRoundtripTCPAndMCP(t *testing.T) {
 
 	be := newFakeBackend()
 	srv, err := New(Options{
-		Backend: be,
-		Version: "1.4.2",
-		Listen:  "127.0.0.1:0",
-		Logger:  discardLogger(),
+		Backend:   be,
+		Version:   "1.4.2",
+		Listen:    "127.0.0.1:0",
+		AuthToken: testToken,
+		Logger:    discardLogger(),
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -172,7 +173,7 @@ func TestClientDaemonRoundtripTCPAndMCP(t *testing.T) {
 		t.Fatalf("Addr()=%q TCPAddr()=%q", srv.Addr(), srv.TCPAddr())
 	}
 
-	cli, err := NewClient(ClientOptions{BaseURL: "http://" + srv.TCPAddr()})
+	cli, err := NewClient(ClientOptions{BaseURL: "http://" + srv.TCPAddr(), AuthToken: testToken})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -183,7 +184,8 @@ func TestClientDaemonRoundtripTCPAndMCP(t *testing.T) {
 	// The Streamable HTTP MCP endpoint is mounted on the daemon at /mcp.
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "daemon-mcp-test", Version: "0.0.1"}, nil)
 	session, err := mcpClient.Connect(t.Context(), &mcp.StreamableClientTransport{
-		Endpoint: "http://" + srv.TCPAddr() + "/mcp",
+		Endpoint:   "http://" + srv.TCPAddr() + "/mcp",
+		HTTPClient: authorizedHTTPClient(testToken),
 	}, nil)
 	if err != nil {
 		t.Fatalf("mcp Connect over daemon /mcp: %v", err)
@@ -519,6 +521,7 @@ func TestSecurityOriginRoutesHeadersAndInputSanitization(t *testing.T) {
 		Backend:      newFakeBackend(),
 		Version:      "sec-test",
 		Listen:       "127.0.0.1:0",
+		AuthToken:    testToken,
 		AllowedHosts: []string{"track.internal"},
 		Logger:       discardLogger(),
 	})
@@ -533,6 +536,7 @@ func TestSecurityOriginRoutesHeadersAndInputSanitization(t *testing.T) {
 	})
 
 	baseURL := "http://" + srv.TCPAddr()
+	authed := authorizedHTTPClient(testToken)
 
 	t.Run("cross-origin Origin header rejected with 403 on /v1/* and /mcp", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -547,7 +551,7 @@ func TestSecurityOriginRoutesHeadersAndInputSanitization(t *testing.T) {
 			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+tc.path, bytes.NewReader([]byte(`{}`)))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Origin", tc.origin)
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := authed.Do(req)
 			if err != nil {
 				t.Fatalf("POST %s Origin=%q: %v", tc.path, tc.origin, err)
 			}
@@ -563,7 +567,7 @@ func TestSecurityOriginRoutesHeadersAndInputSanitization(t *testing.T) {
 		for _, origin := range []string{"http://127.0.0.1:4245", "https://track.internal:4245"} {
 			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+healthzPath, nil)
 			req.Header.Set("Origin", origin)
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := authed.Do(req)
 			if err != nil {
 				t.Fatalf("GET /healthz Origin=%q: %v", origin, err)
 			}
@@ -581,7 +585,7 @@ func TestSecurityOriginRoutesHeadersAndInputSanitization(t *testing.T) {
 	})
 
 	t.Run("routing: unknown path is 404 and wrong method is 405 with Allow", func(t *testing.T) {
-		resp, err := http.Get(baseURL + "/v1/nope") //nolint:noctx // test request against a loopback test server.
+		resp, err := authed.Get(baseURL + "/v1/nope") //nolint:noctx // test request against a loopback test server.
 		if err != nil {
 			t.Fatalf("GET unknown: %v", err)
 		}
@@ -590,7 +594,7 @@ func TestSecurityOriginRoutesHeadersAndInputSanitization(t *testing.T) {
 			t.Errorf("unknown path status = %d, want 404", resp.StatusCode)
 		}
 
-		resp, err = http.Get(baseURL + lookupPath) //nolint:noctx // test request against a loopback test server.
+		resp, err = authed.Get(baseURL + lookupPath) //nolint:noctx // test request against a loopback test server.
 		if err != nil {
 			t.Fatalf("GET lookup: %v", err)
 		}
@@ -606,7 +610,7 @@ func TestSecurityOriginRoutesHeadersAndInputSanitization(t *testing.T) {
 			if ct != "" {
 				req.Header.Set("Content-Type", ct)
 			}
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := authed.Do(req)
 			if err != nil {
 				t.Fatalf("POST /v1/shutdown CT=%q: %v", ct, err)
 			}
@@ -617,7 +621,7 @@ func TestSecurityOriginRoutesHeadersAndInputSanitization(t *testing.T) {
 		}
 		// The daemon must still be alive after rejected shutdown attempts.
 		healthReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+healthzPath, nil)
-		healthResp, err := http.DefaultClient.Do(healthReq)
+		healthResp, err := authed.Do(healthReq)
 		if err != nil {
 			t.Fatalf("healthz after rejected shutdown: %v", err)
 		}
@@ -640,7 +644,7 @@ func TestSecurityOriginRoutesHeadersAndInputSanitization(t *testing.T) {
 		for _, tc := range cases {
 			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+lookupPath, strings.NewReader(tc.body))
 			req.Header.Set("Content-Type", "application/json")
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := authed.Do(req)
 			if err != nil {
 				t.Fatalf("%s request: %v", tc.name, err)
 			}
@@ -687,6 +691,7 @@ func TestIdleTimeoutAutoShutdown(t *testing.T) {
 		Backend:     be,
 		Version:     "idle-test",
 		Listen:      "127.0.0.1:0",
+		AuthToken:   testToken,
 		IdleTimeout: 60 * time.Millisecond,
 		Logger:      discardLogger(),
 	})
@@ -696,7 +701,7 @@ func TestIdleTimeoutAutoShutdown(t *testing.T) {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(t.Context()) }()
 
-	cli, err := NewClient(ClientOptions{BaseURL: "http://" + srv.TCPAddr()})
+	cli, err := NewClient(ClientOptions{BaseURL: "http://" + srv.TCPAddr(), AuthToken: testToken})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -742,9 +747,10 @@ func TestShutdownBeforeServeAndUnreachableClient(t *testing.T) {
 	t.Parallel()
 
 	srv, err := New(Options{
-		Backend: newFakeBackend(),
-		Listen:  "127.0.0.1:0",
-		Logger:  discardLogger(),
+		Backend:   newFakeBackend(),
+		Listen:    "127.0.0.1:0",
+		AuthToken: testToken,
+		Logger:    discardLogger(),
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

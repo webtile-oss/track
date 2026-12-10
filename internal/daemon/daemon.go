@@ -2,8 +2,9 @@
 // subagents reuse one set of per-repository stores and one native MCP endpoint.
 //
 // The daemon exposes a REST API (/healthz and /v1/*), a stateless Streamable HTTP MCP endpoint (/mcp),
-// Unix domain socket and loopback or authenticated TCP listeners, DNS-rebinding Host validation, optional
-// Bearer authentication, file-locked detached autostart, and idle-timeout auto-shutdown.
+// Unix domain socket and loopback or authenticated TCP listeners, DNS-rebinding Host validation, Bearer
+// authentication on every TCP request (with a per-user token by default), file-locked detached autostart, and
+// idle-timeout auto-shutdown.
 package daemon
 
 import (
@@ -67,14 +68,20 @@ type Options struct {
 	// Version is reported by GET /healthz and the mounted /mcp server.
 	Version string
 	// Listen is the TCP listen address (host:port) or "off" to disable TCP.
-	// When both Listen and SocketPath are empty, Listen defaults to config.DefaultListenAddr and SocketPath
-	// defaults to DefaultSocketPath(). When only SocketPath is set, TCP is disabled.
+	// When both Listen and SocketPath are empty, the Unix socket at DefaultSocketPath() is served on Linux and macOS,
+	// and Listen defaults to config.DefaultListenAddr on Windows, which has no Unix sockets. When only SocketPath is
+	// set, TCP is disabled.
 	Listen string
 	// SocketPath is the Unix domain socket path. Ignored on Windows.
 	SocketPath string
-	// AuthToken enables Bearer authentication on TCP listeners (except GET /healthz). It is mandatory for
-	// non-loopback TCP listen addresses (WEBTILE_TRACK_AUTH_TOKEN). It is never logged.
+	// AuthToken is the Bearer token that every /v1/* and /mcp request arriving over TCP must present (GET /healthz
+	// stays open). When empty on a loopback TCP listener, the per-user token in DataDir is used. A non-loopback
+	// listener must set it (WEBTILE_TRACK_AUTH_TOKEN). It is never logged. Unix socket requests are not
+	// authenticated: the socket's 0600 mode and private directory restrict them to the owner.
 	AuthToken string
+	// DataDir holds the per-user token (see LoadOrCreateToken) used by loopback TCP listeners when AuthToken is
+	// empty. It is required in that case, so New never creates the token in an unintended directory.
+	DataDir string
 	// AllowedHosts lists extra Host header values accepted on TCP listeners in addition to loopback hosts
 	// and any explicit non-wildcard listen host.
 	AllowedHosts []string
@@ -168,6 +175,17 @@ func New(opts Options) (*Server, error) {
 	}
 
 	listenTCP := !isListenOff(listenAddr)
+	authToken := opts.AuthToken
+	if listenTCP && authToken == "" {
+		if opts.DataDir == "" {
+			return nil, &ConfigError{Message: "daemon: a data directory is required for the per-user token that protects TCP listeners"}
+		}
+		authToken, err = LoadOrCreateToken(opts.DataDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	unixPath := ""
 	switch {
 	case runtime.GOOS == "windows":
@@ -238,14 +256,16 @@ func New(opts Options) (*Server, error) {
 				extraHosts = append(extraHosts, host)
 			}
 		}
+		// Every TCP request presents the Bearer token. Unix socket requests are not checked, because the socket is
+		// owner-only and only the unixHandler below serves it.
 		tcpHandler := newAPIHandler(handlerConfig{
 			backend:      opts.Backend,
 			version:      opts.Version,
 			startedAt:    s.startedAt,
 			mcp:          mcpHandler,
 			logger:       opts.Logger,
-			authToken:    opts.AuthToken,
-			requireAuth:  opts.AuthToken != "",
+			authToken:    authToken,
+			requireAuth:  true,
 			checkHost:    true,
 			allowedHosts: extraHosts,
 			onShutdown:   s.requestShutdown,
@@ -394,9 +414,14 @@ func (s *Server) requestShutdown() {
 	})
 }
 
+// resolveListenTargets applies the defaults of an unconfigured daemon: a Unix socket only on Linux and macOS, and a
+// loopback TCP listener only on Windows.
 func resolveListenTargets(listen, socketPath string) (string, string) {
 	if listen == "" && socketPath == "" {
-		return config.DefaultListenAddr, DefaultSocketPath()
+		if runtime.GOOS == "windows" {
+			return config.DefaultListenAddr, ""
+		}
+		return listenOff, DefaultSocketPath()
 	}
 	if listen == "" {
 		return listenOff, socketPath

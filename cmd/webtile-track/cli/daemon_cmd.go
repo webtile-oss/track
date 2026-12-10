@@ -19,7 +19,14 @@ func runStop(ctx context.Context, args []string, e runEnv) int {
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
-	s := cf.resolve(fs, e.getenv)
+	cfg, code, ok := loadConfig(e)
+	if !ok {
+		return code
+	}
+	s, err := cf.resolve(fs, e.getenv).withConfig(cfg, e.getenv)
+	if err != nil {
+		return reportError(e.stderr, err)
+	}
 	client, _, endpoint, err := probeDaemon(ctx, s)
 	if errors.Is(err, daemon.ErrDaemonUnreachable) {
 		_, _ = fmt.Fprintf(e.stdout, "%s daemon is not running\n", brand.BinaryName)

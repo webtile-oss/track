@@ -9,6 +9,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/webtile-oss/track/internal/config"
 	"github.com/webtile-oss/track/internal/mcpserver"
 	"github.com/webtile-oss/track/internal/model"
 	"github.com/webtile-oss/track/internal/selfupdate"
@@ -35,7 +36,13 @@ func executeMCP(ctx context.Context, args []string, e runEnv) int {
 		return code
 	}
 	logger := newLogger(e.stderr, cfg.LogLevel)
-	backend, closeBackend, err := connectBackend(ctx, cf.resolve(fs, e.getenv), cfg, e)
+	// The daemon's working directory is unrelated to this session's repository, so the workspace of this process is
+	// resolved once here and supplied to every request that names none.
+	workspace, err := resolveWorkspace("")
+	if err != nil {
+		return reportError(e.stderr, err)
+	}
+	backend, closeBackend, err := connectMCPBackend(ctx, cf.resolve(fs, e.getenv), cfg, e)
 	if err != nil {
 		if ctx.Err() != nil {
 			return exitOK
@@ -45,7 +52,118 @@ func executeMCP(ctx context.Context, args []string, e runEnv) int {
 	defer func() { _ = closeBackend() }()
 
 	notifier := newReleaseNotifier(cfg.UpdateCheck, logger)
-	return serveMCP(ctx, backend, notifier, logger, e)
+	return serveMCP(ctx, defaultWorkspaceBackend{Backend: backend, workspace: workspace}, notifier, logger, e)
+}
+
+// connectMCPBackend connects an MCP session. --standalone uses the in-process engine. Otherwise the shared daemon is started
+// or joined now, behind a reconnectingBackend, and a keepalive probes it until the returned close function runs.
+func connectMCPBackend(ctx context.Context, s connectSettings, cfg config.Config, e runEnv) (model.Backend, func() error, error) {
+	if s.standalone {
+		return connectBackend(ctx, s, cfg, e)
+	}
+	logger := newLogger(e.stderr, cfg.LogLevel)
+	s, err := s.withConfig(cfg, e.getenv)
+	if err != nil {
+		return nil, nil, err
+	}
+	rb := newReconnectingBackend(s.connector(logger), logger)
+	if _, err := rb.current(ctx); err != nil {
+		return nil, nil, err
+	}
+	keepCtx, stopKeepAlive := context.WithCancel(ctx)
+	go keepDaemonAlive(keepCtx, rb, keepAliveInterval(cfg.DaemonIdleTimeout))
+	return rb, func() error {
+		stopKeepAlive()
+		return rb.Close()
+	}, nil
+}
+
+// defaultWorkspaceBackend supplies a workspace to every request that names none. The daemon resolves an empty workspace
+// against its own working directory, so without this an MCP session without an explicit workspace would read and write
+// another repository's store.
+type defaultWorkspaceBackend struct {
+	model.Backend
+	workspace string
+}
+
+// Lookup fills in the default workspace and forwards the request.
+func (b defaultWorkspaceBackend) Lookup(ctx context.Context, req model.LookupRequest) (*model.LookupResponse, error) {
+	if req.Workspace == "" {
+		req.Workspace = b.workspace
+	}
+	return b.Backend.Lookup(ctx, req)
+}
+
+// Record fills in the default workspace and forwards the request.
+func (b defaultWorkspaceBackend) Record(ctx context.Context, req model.RecordRequest) (*model.RecordResponse, error) {
+	if req.Workspace == "" {
+		req.Workspace = b.workspace
+	}
+	return b.Backend.Record(ctx, req)
+}
+
+// Feedback fills in the default workspace and forwards the request.
+func (b defaultWorkspaceBackend) Feedback(ctx context.Context, req model.FeedbackRequest) (*model.FeedbackResponse, error) {
+	if req.Workspace == "" {
+		req.Workspace = b.workspace
+	}
+	return b.Backend.Feedback(ctx, req)
+}
+
+// Inspect fills in the default workspace and forwards the request.
+func (b defaultWorkspaceBackend) Inspect(ctx context.Context, req model.InspectRequest) (*model.InspectResponse, error) {
+	if req.Workspace == "" {
+		req.Workspace = b.workspace
+	}
+	return b.Backend.Inspect(ctx, req)
+}
+
+// Precheck fills in the default workspace and forwards the request.
+func (b defaultWorkspaceBackend) Precheck(ctx context.Context, req model.PrecheckRequest) (*model.PrecheckResponse, error) {
+	if req.Workspace == "" {
+		req.Workspace = b.workspace
+	}
+	return b.Backend.Precheck(ctx, req)
+}
+
+// HandleHookEvent fills in the default workspace and forwards the event.
+func (b defaultWorkspaceBackend) HandleHookEvent(ctx context.Context, req model.HookEventRequest) (*model.HookEventResponse, error) {
+	if req.Workspace == "" {
+		req.Workspace = b.workspace
+	}
+	return b.Backend.HandleHookEvent(ctx, req)
+}
+
+// Mine fills in the default workspace and forwards the request.
+func (b defaultWorkspaceBackend) Mine(ctx context.Context, req model.MineRequest) (*model.MineResponse, error) {
+	if req.Workspace == "" {
+		req.Workspace = b.workspace
+	}
+	return b.Backend.Mine(ctx, req)
+}
+
+// Export fills in the default workspace and forwards the request.
+func (b defaultWorkspaceBackend) Export(ctx context.Context, req model.ExportRequest) (*model.ExportResponse, error) {
+	if req.Workspace == "" {
+		req.Workspace = b.workspace
+	}
+	return b.Backend.Export(ctx, req)
+}
+
+// Import fills in the default workspace and forwards the request.
+func (b defaultWorkspaceBackend) Import(ctx context.Context, req model.ImportRequest) (*model.ImportResponse, error) {
+	if req.Workspace == "" {
+		req.Workspace = b.workspace
+	}
+	return b.Backend.Import(ctx, req)
+}
+
+// Status fills in the default workspace and forwards the request.
+func (b defaultWorkspaceBackend) Status(ctx context.Context, req model.StatusRequest) (*model.StatusResponse, error) {
+	if req.Workspace == "" {
+		req.Workspace = b.workspace
+	}
+	return b.Backend.Status(ctx, req)
 }
 
 // newReleaseNotifier configures the optional daily release check. It stays off unless the update-check setting or

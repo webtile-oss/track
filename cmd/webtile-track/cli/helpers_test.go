@@ -328,10 +328,15 @@ func fakeSetupEnv(t *testing.T, euid int) setup.Env {
 // that closes when Serve returns. The daemon stops when the test ends.
 func startTestDaemon(t *testing.T, backend model.Backend) (string, <-chan struct{}) {
 	t.Helper()
+	// The daemon keeps its per-user token in the data directory, and a client finds that token through the same
+	// environment, so the test points both at one fresh directory.
+	dataDir := t.TempDir()
+	t.Setenv(brand.EnvVar("DATA_DIR"), dataDir)
 	srv, err := daemon.New(daemon.Options{
 		Backend: backend,
 		Version: "test",
 		Listen:  "127.0.0.1:0",
+		DataDir: dataDir,
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {

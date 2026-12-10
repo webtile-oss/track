@@ -17,6 +17,7 @@ import (
 	"os"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -132,8 +133,8 @@ type apiHandler struct {
 }
 
 type route struct {
-	method string
-	serve  http.HandlerFunc
+	methods []string
+	serve   http.HandlerFunc
 }
 
 func newAPIHandler(cfg handlerConfig) http.Handler {
@@ -148,19 +149,21 @@ func newAPIHandler(cfg handlerConfig) http.Handler {
 	if h.logger == nil {
 		h.logger = slog.Default()
 	}
+	post := []string{http.MethodPost}
 	h.routes = map[string]route{
-		healthzPath:   {method: http.MethodGet, serve: h.healthz},
-		lookupPath:    {method: http.MethodPost, serve: jsonRoute(h, requestTimeout, h.backend.Lookup)},
-		recordPath:    {method: http.MethodPost, serve: jsonRoute(h, requestTimeout, h.backend.Record)},
-		feedbackPath:  {method: http.MethodPost, serve: jsonRoute(h, requestTimeout, h.backend.Feedback)},
-		inspectPath:   {method: http.MethodPost, serve: jsonRoute(h, requestTimeout, h.backend.Inspect)},
-		precheckPath:  {method: http.MethodPost, serve: jsonRoute(h, requestTimeout, h.backend.Precheck)},
-		hookEventPath: {method: http.MethodPost, serve: jsonRoute(h, requestTimeout, h.backend.HandleHookEvent)},
-		minePath:      {method: http.MethodPost, serve: jsonRoute(h, longRequestTimeout, h.backend.Mine)},
-		exportPath:    {method: http.MethodPost, serve: jsonRoute(h, longRequestTimeout, h.backend.Export)},
-		importPath:    {method: http.MethodPost, serve: jsonRoute(h, longRequestTimeout, h.backend.Import)},
-		statusPath:    {method: http.MethodPost, serve: h.status},
-		shutdownPath:  {method: http.MethodPost, serve: h.shutdown},
+		healthzPath:   {methods: []string{http.MethodGet}, serve: h.healthz},
+		lookupPath:    {methods: post, serve: jsonRoute(h, requestTimeout, h.backend.Lookup)},
+		recordPath:    {methods: post, serve: jsonRoute(h, requestTimeout, h.backend.Record)},
+		feedbackPath:  {methods: post, serve: jsonRoute(h, requestTimeout, h.backend.Feedback)},
+		inspectPath:   {methods: post, serve: jsonRoute(h, requestTimeout, h.backend.Inspect)},
+		precheckPath:  {methods: post, serve: jsonRoute(h, requestTimeout, h.backend.Precheck)},
+		hookEventPath: {methods: post, serve: jsonRoute(h, requestTimeout, h.backend.HandleHookEvent)},
+		minePath:      {methods: post, serve: jsonRoute(h, longRequestTimeout, h.backend.Mine)},
+		exportPath:    {methods: post, serve: jsonRoute(h, longRequestTimeout, h.backend.Export)},
+		importPath:    {methods: post, serve: jsonRoute(h, longRequestTimeout, h.backend.Import)},
+		// GET reads the workspace from the query and POST from a JSON body, as SPEC §5.1 and daemon.Client define.
+		statusPath:   {methods: []string{http.MethodGet, http.MethodPost}, serve: h.status},
+		shutdownPath: {methods: post, serve: h.shutdown},
 	}
 
 	var next http.Handler = h
@@ -204,10 +207,10 @@ func (h *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case !ok:
 		h.refuseUnread(w, r, http.StatusNotFound, string(terr.CodeInvalidRequest), "no such route")
-	case r.Method != rt.method:
-		w.Header().Set("Allow", rt.method)
+	case !slices.Contains(rt.methods, r.Method):
+		w.Header().Set("Allow", strings.Join(rt.methods, ", "))
 		h.refuseUnread(w, r, http.StatusMethodNotAllowed, string(terr.CodeInvalidRequest), "method not allowed")
-	case rt.method == http.MethodGet:
+	case r.Method == http.MethodGet:
 		closeUnreadBody(w, r)
 		rt.serve(w, r)
 	default:
@@ -225,10 +228,13 @@ func (h *apiHandler) healthz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// status answers POST /v1/status. The body is optional, and the response always names the daemon process.
+// status answers GET /v1/status?workspace=... and POST /v1/status with an optional JSON body. The response always
+// names the daemon process.
 func (h *apiHandler) status(w http.ResponseWriter, r *http.Request) {
 	var req model.StatusRequest
-	if r.ContentLength != 0 && !h.readJSON(w, r, &req) {
+	if r.Method == http.MethodGet {
+		req.Workspace = r.URL.Query().Get("workspace")
+	} else if r.ContentLength != 0 && !h.readJSON(w, r, &req) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)

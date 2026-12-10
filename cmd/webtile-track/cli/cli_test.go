@@ -119,6 +119,27 @@ func TestInvalidFlagValuesFailBeforeConnecting(t *testing.T) {
 	}
 }
 
+// TestExportForwardsWorkspaceAndOutputPath checks that export hands the backend the repository and an absolute output path
+// inside the test workspace. The daemon confines its writes to such paths, so the CLI must not invent another location.
+func TestExportForwardsWorkspaceAndOutputPath(t *testing.T) {
+	isolateUserDirs(t)
+	ws := t.TempDir()
+	out := filepath.Join(ws, "exports", "cards.jsonl")
+	fake := &fakeBackend{exportResp: &model.ExportResponse{RepoID: "repo-1", Count: 2, Path: out}}
+	code, stdout, stderr := runCLI(t, standaloneDeps(fake), "export", "--standalone", "--workspace", ws, "--out", out)
+	if code != exitOK {
+		t.Fatalf("export exit = %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, "exported 2 cards to "+out) {
+		t.Fatalf("export stdout = %q", stdout)
+	}
+	fake.locked(func() {
+		if fake.exportReq.Workspace != ws || fake.exportReq.Path != out {
+			t.Fatalf("export request = %+v, want workspace %q and path %q", fake.exportReq, ws, out)
+		}
+	})
+}
+
 func TestEvalWithoutHarnessReportsUnavailable(t *testing.T) {
 	code, _, stderr := runCLI(t, Deps{}, "eval")
 	if code != exitFailure {

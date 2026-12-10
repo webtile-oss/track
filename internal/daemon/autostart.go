@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,8 +44,11 @@ type EnsureOptions struct {
 	// ListenAddr is the loopback TCP address (host:port) used when SocketPath is empty. Defaults to
 	// config.DefaultListenAddr ("127.0.0.1:4245"). Non-loopback addresses are refused.
 	ListenAddr string
-	// AuthToken is sent as a Bearer token on probes when non-empty.
+	// AuthToken is sent as a Bearer token on TCP probes and clients. When empty for a TCP target, the per-user token
+	// in DataDir is used (see ResolveTCPToken).
 	AuthToken string
+	// DataDir holds the per-user token of a TCP daemon. Empty means no per-user token is read.
+	DataDir string
 	// Exe is the binary to spawn. Empty defaults to os.Executable().
 	Exe string
 	// BaseArgs overrides the initial daemon subcommand arguments. Empty defaults to
@@ -92,6 +96,10 @@ func EnsureRunning(ctx context.Context, opts EnsureOptions) (Endpoint, error) {
 	}
 	if !loopback {
 		return Endpoint{}, fmt.Errorf("daemon: refusing to auto-start a daemon for a non-loopback address %s", opts.ListenAddr)
+	}
+	opts, err = opts.withTCPToken()
+	if err != nil {
+		return Endpoint{}, err
 	}
 
 	target := opts.target()
@@ -148,6 +156,20 @@ func EnsureRunning(ctx context.Context, opts EnsureOptions) (Endpoint, error) {
 	}
 	ep.Started = true
 	return ep, nil
+}
+
+// withTCPToken fills in the per-user token of a TCP target, so that probes and the caller's client authenticate. A Unix
+// socket target needs no token.
+func (o EnsureOptions) withTCPToken() (EnsureOptions, error) {
+	if o.SocketPath != "" {
+		return o, nil
+	}
+	token, err := ResolveTCPToken(o.AuthToken, o.DataDir)
+	if err != nil {
+		return o, err
+	}
+	o.AuthToken = token
+	return o, nil
 }
 
 func (o EnsureOptions) withDefaults() EnsureOptions {
@@ -349,7 +371,7 @@ func startDetached(ctx context.Context, exe string, args []string, env []string,
 }
 
 // daemonCommand builds the detached daemon command. Its environment is the caller's environment with every
-// WEBTILE_* variable removed and the explicit env overrides appended.
+// WEBTILE_* variable except the preserved WEBTILE_TRACK_* settings removed, and the explicit env overrides appended.
 func daemonCommand(exe string, args, env []string, dir string) *exec.Cmd {
 	cmd := exec.Command(exe, args...) //nolint:gosec,noctx // G204: exe and args are constructed by EnsureRunning; the detached daemon intentionally outlives the caller's context.
 	cmd.Dir = dir
@@ -357,18 +379,42 @@ func daemonCommand(exe string, args, env []string, dir string) *exec.Cmd {
 	return cmd
 }
 
-// daemonEnv returns inherited with every WEBTILE_* entry removed, followed by overrides. Inherited brand settings
-// never reach an auto-started daemon implicitly; only the explicit overrides chosen by the caller do.
+// daemonPreservedSuffixes names the WEBTILE_TRACK_* settings an auto-started daemon inherits, so its stores, log level,
+// timeouts, release check, and endpoints match the caller's. The auth token is not in this list: it reaches the daemon
+// only as an explicit override.
+var daemonPreservedSuffixes = []string{
+	"DATA_DIR", "LOG_LEVEL", "DAEMON_IDLE", "REQUEST_TIMEOUT", "HOOK_TIMEOUT", "MAX_LOOKUP_CARDS", "UPDATE_CHECK", "SOCKET", "LISTEN",
+}
+
+// daemonEnv returns inherited minus every WEBTILE_* entry that is not a preserved setting, minus any inherited entry an
+// override replaces, followed by overrides. Unrelated brand settings and secrets never reach an auto-started daemon.
 func daemonEnv(inherited, overrides []string) []string {
 	prefix := brand.ScrubEnvPrefix()
 	env := make([]string, 0, len(inherited)+len(overrides))
 	for _, kv := range inherited {
-		if len(kv) >= len(prefix) && strings.EqualFold(kv[:len(prefix)], prefix) {
+		name, _, _ := strings.Cut(kv, "=")
+		if len(kv) >= len(prefix) && strings.EqualFold(kv[:len(prefix)], prefix) && !preservedDaemonVariable(name) {
+			continue
+		}
+		if slices.ContainsFunc(overrides, func(o string) bool { return variableNamed(o, name) }) {
 			continue
 		}
 		env = append(env, kv)
 	}
 	return append(env, overrides...)
+}
+
+// preservedDaemonVariable reports whether name is one of the inherited WEBTILE_TRACK_* settings.
+func preservedDaemonVariable(name string) bool {
+	return slices.ContainsFunc(daemonPreservedSuffixes, func(suffix string) bool {
+		return strings.EqualFold(name, brand.EnvVar(suffix))
+	})
+}
+
+// variableNamed reports whether the NAME=value entry kv sets the variable name.
+func variableNamed(kv, name string) bool {
+	kvName, _, _ := strings.Cut(kv, "=")
+	return strings.EqualFold(kvName, name)
 }
 
 func daemonWorkDir() string {

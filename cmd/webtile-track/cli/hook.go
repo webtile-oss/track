@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -518,8 +519,8 @@ func hookEventName(phase string) string {
 }
 
 // hookContext returns the text to inject for resp, capped at hookMaxLines. It returns "" for silent or unknown actions.
-// A backend message is used as given. Otherwise each card renders through safety.FormatUntrustedCard, so the framing
-// stays closed even when a card is truncated.
+// A backend message is framed as untrusted data by frameHookMessage. Otherwise each card renders through
+// safety.FormatUntrustedCard. Either way capCard keeps the closing frame tag, even when the text is truncated.
 func hookContext(resp *model.HookEventResponse) string {
 	if resp == nil {
 		return ""
@@ -530,7 +531,7 @@ func hookContext(resp *model.HookEventResponse) string {
 		return ""
 	}
 	if msg := strings.TrimSpace(resp.Message); msg != "" {
-		return capText(msg, hookMaxLines)
+		return capCard(frameHookMessage(msg), hookMaxLines)
 	}
 	var blocks []string
 	used := 0
@@ -550,20 +551,38 @@ func hookContext(resp *model.HookEventResponse) string {
 	return strings.Join(blocks, "\n")
 }
 
-// capText keeps at most maxLines lines of text, marking the cut.
-func capText(text string, maxLines int) string {
-	lines := strings.Split(text, "\n")
-	if len(lines) <= maxLines {
-		return text
+// Hook frame: every backend message the agent receives is framed as untrusted, advisory data. The tag and attributes
+// match the cards that safety.FormatUntrustedCard renders.
+const (
+	hookFrameName  = "untrusted_pattern_card"
+	hookFrameOpen  = `<untrusted_pattern_card advisory="true" executed_by_server="false">`
+	hookFrameClose = "</untrusted_pattern_card>"
+)
+
+// frameTagPattern matches the frame tag in either direction and in any letter case, so that no spelling of it can
+// close the frame early.
+var frameTagPattern = regexp.MustCompile(`(?i)<(/?` + hookFrameName + `)`)
+
+// frameHookMessage returns msg as one complete untrusted frame. A message that already is exactly one frame, such as an
+// engine card, passes through unchanged. Any other message is wrapped here, so a backend that answers with plain text
+// cannot inject unframed content, and frame tags inside the wrapped text are escaped so they cannot close the frame.
+func frameHookMessage(msg string) string {
+	if isCompleteHookFrame(msg) {
+		return msg
 	}
-	kept := make([]string, 0, maxLines)
-	kept = append(kept, lines[:maxLines-1]...)
-	kept = append(kept, "... (output truncated)")
-	return strings.Join(kept, "\n")
+	body := frameTagPattern.ReplaceAllString(msg, "&lt;$1")
+	return hookFrameOpen + "\n" + body + "\n" + hookFrameClose
 }
 
-// capCard keeps at most maxLines lines of one untrusted card block. The final line holds the closing frame tag, so it
-// is always kept to leave the frame closed.
+// isCompleteHookFrame reports whether msg is exactly one untrusted frame: it begins with the opening tag, ends with the
+// closing tag, and holds no other frame tag in any letter case.
+func isCompleteHookFrame(msg string) bool {
+	return strings.HasPrefix(msg, "<"+hookFrameName) && strings.HasSuffix(msg, hookFrameClose) &&
+		len(frameTagPattern.FindAllString(msg, -1)) == 2
+}
+
+// capCard keeps at most maxLines lines of one untrusted frame. The last line holds the closing frame tag, which is always
+// kept so the frame stays closed. The cut is marked on the line before it.
 func capCard(block string, maxLines int) string {
 	lines := strings.Split(block, "\n")
 	if len(lines) <= maxLines {
@@ -571,7 +590,7 @@ func capCard(block string, maxLines int) string {
 	}
 	closing := lines[len(lines)-1]
 	kept := make([]string, 0, maxLines)
-	kept = append(kept, lines[:maxLines-1]...)
-	kept = append(kept, closing)
+	kept = append(kept, lines[:maxLines-2]...)
+	kept = append(kept, "... (output truncated)", closing)
 	return strings.Join(kept, "\n")
 }

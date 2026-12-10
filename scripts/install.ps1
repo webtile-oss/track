@@ -13,7 +13,8 @@
 #   BASE_URL     Directory URL holding the release archive and checksums.txt.
 #   NO_SETUP     Set to 1 to skip "webtile-track setup".
 #   ALLOW_ROOT   Set to 1 to allow running as Administrator. Default: refused.
-#   FORCE        Set to 1 to replace a webtile-track.exe owned by Scoop.
+#   FORCE        Set to 1 to replace a webtile-track.exe owned by Scoop, or to overwrite an existing file
+#                that is not webtile-track.
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
@@ -65,6 +66,12 @@
         }
         if ($found.Count -ne 1) { throw "checksums.txt has no unique entry for $AssetName" }
         return $found[0]
+    }
+
+    function Test-WebtileTrackOwnedBinary([string]$Path) {
+        # Go binaries embed the module path, which install.sh checks for in the same way.
+        $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($Path))
+        return $text.Contains('github.com/webtile-oss/track')
     }
 
     function Test-WebtileTrackElevated {
@@ -165,6 +172,9 @@
             if (Test-Path -LiteralPath $dest -PathType Container) { throw "$dest is a folder; remove it or set INSTALL_DIR" }
             if ((Test-Path -LiteralPath $dest -PathType Leaf) -and ($dest -match '\\scoop\\') -and ($env:FORCE -ne '1')) {
                 throw "$dest is owned by Scoop; upgrade with: scoop update webtile-track, or set FORCE=1"
+            }
+            if ((Test-Path -LiteralPath $dest -PathType Leaf) -and ($env:FORCE -ne '1') -and -not (Test-WebtileTrackOwnedBinary $dest)) {
+                throw "$dest already exists and does not appear to be webtile-track; remove it or set FORCE=1 to overwrite"
             }
             New-Item -ItemType Directory -Force -Path $installDir | Out-Null
             Install-WebtileTrackBinary $binary $dest

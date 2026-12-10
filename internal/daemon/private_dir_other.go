@@ -8,3 +8,8 @@ import "io/fs"
 func checkPrivateDir(_ string, _ fs.FileInfo) error {
 	return nil
 }
+
+// checkPrivateFile accepts existing files on platforms without POSIX owner-only mode bits.
+func checkPrivateFile(_ string, _ fs.FileInfo) error {
+	return nil
+}

@@ -3,7 +3,13 @@ Description=Webtile Track daemon
 Documentation=https://webtile.sh/track/
 
 [Service]
-ExecStart=%h/.local/bin/webtile-track serve
+# The leading + runs mkdir with full privileges, outside the sandbox below. Under ProtectHome=read-only a plain
+# ExecStartPre cannot create the data directory on a first start, and ReadWritePaths= needs the directories to exist
+# before the sandbox is set up. Running as the service user, the + command creates both directories ahead of ExecStart.
+ExecStartPre=+/usr/bin/mkdir -p %h/.local/share/webtile/track %h/.cache/webtile/track
+# Listen on the Unix socket only. The socket is owner-only (0600) in a 0700 runtime directory. Add a TCP listener
+# explicitly if a loopback client needs one; it then requires the per-user token in the data directory.
+ExecStart=%h/.local/bin/webtile-track serve --listen off
 Restart=on-failure
 MemoryMax=512M
 MemoryHigh=384M
@@ -16,7 +22,7 @@ RuntimeDirectory=webtile/track
 RuntimeDirectoryMode=0700
 CacheDirectory=webtile/track
 CacheDirectoryMode=0700
-ReadWritePaths=-%h/.local/share/webtile/track
+ReadWritePaths=%h/.local/share/webtile/track %h/.cache/webtile/track
 
 [Install]
 WantedBy=default.target

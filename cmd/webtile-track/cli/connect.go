@@ -45,7 +45,7 @@ func bindConnectFlags(fs *flag.FlagSet, standalone bool) *connectFlags {
 	}
 	fs.StringVar(&cf.socket, "socket", "", "daemon Unix socket path (default $XDG_RUNTIME_DIR/webtile/track/daemon.sock)")
 	fs.StringVar(&cf.listen, "listen", "", "daemon loopback TCP address host:port, used instead of the socket when --socket is not set (default 127.0.0.1:4245)")
-	fs.StringVar(&cf.authToken, "auth-token", "", "Bearer token for an authenticated daemon (prefer the "+brand.EnvVar("AUTH_TOKEN")+" environment variable)")
+	fs.StringVar(&cf.authToken, "auth-token", "", "Bearer token for an authenticated daemon (default: the per-user token; prefer the "+brand.EnvVar("AUTH_TOKEN")+" environment variable)")
 	return cf
 }
 
@@ -56,6 +56,8 @@ type connectSettings struct {
 	socketExplicit bool
 	listen         string
 	authToken      string
+	// dataDir holds the per-user token of a TCP daemon. withConfig sets it from the configuration.
+	dataDir string
 }
 
 // resolve applies flag > environment > default precedence. A TCP address set without an explicit socket selects TCP
@@ -82,12 +84,23 @@ func (cf *connectFlags) resolve(fs *flag.FlagSet, getenv func(string) string) co
 	return s
 }
 
+// withConfig records the data directory of cfg. A TCP daemon's per-user token lives there.
+func (s connectSettings) withConfig(cfg config.Config, getenv func(string) string) (connectSettings, error) {
+	dataDir, err := cfg.ResolveDataDir(getenv)
+	if err != nil {
+		return s, fmt.Errorf("resolve data directory: %w", err)
+	}
+	s.dataDir = dataDir
+	return s, nil
+}
+
 // ensureOptions builds the daemon.EnsureRunning options for s.
 func (s connectSettings) ensureOptions(logger *slog.Logger) daemon.EnsureOptions {
 	opts := daemon.EnsureOptions{
 		SocketPath: s.socket,
 		ListenAddr: s.listen,
 		AuthToken:  s.authToken,
+		DataDir:    s.dataDir,
 		Version:    version.Version,
 		Spawn:      daemonSpawn,
 		Logger:     logger,
@@ -97,6 +110,31 @@ func (s connectSettings) ensureOptions(logger *slog.Logger) daemon.EnsureOptions
 		opts.Env = []string{brand.EnvVar("AUTH_TOKEN") + "=" + s.authToken}
 	}
 	return opts
+}
+
+// connector returns the function that starts or joins the shared daemon and opens a client on it.
+func (s connectSettings) connector(logger *slog.Logger) func(ctx context.Context) (*daemon.Client, error) {
+	return func(ctx context.Context) (*daemon.Client, error) {
+		ep, err := daemon.EnsureRunning(ctx, s.ensureOptions(logger))
+		if err != nil {
+			return nil, err
+		}
+		return s.clientFor(ep)
+	}
+}
+
+// clientFor opens a client on ep. A TCP endpoint is authenticated with the explicit token, or else with the per-user
+// token of the data directory.
+func (s connectSettings) clientFor(ep daemon.Endpoint) (*daemon.Client, error) {
+	token := s.authToken
+	if ep.BaseURL != "" {
+		resolved, err := daemon.ResolveTCPToken(s.authToken, s.dataDir)
+		if err != nil {
+			return nil, err
+		}
+		token = resolved
+	}
+	return daemon.NewClientFromEndpoint(ep, token)
 }
 
 // connectBackend returns the backend a command should use: the in-process engine for --standalone, otherwise the
@@ -112,11 +150,11 @@ func connectBackend(ctx context.Context, s connectSettings, cfg config.Config, e
 		}
 		return b, b.Close, nil
 	}
-	ep, err := daemon.EnsureRunning(ctx, s.ensureOptions(newLogger(e.stderr, cfg.LogLevel)))
+	s, err := s.withConfig(cfg, e.getenv)
 	if err != nil {
 		return nil, nil, err
 	}
-	c, err := daemon.NewClientFromEndpoint(ep, s.authToken)
+	c, err := s.connector(newLogger(e.stderr, cfg.LogLevel))(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -153,7 +191,11 @@ func probeDaemon(ctx context.Context, s connectSettings) (*daemon.Client, *daemo
 	if strings.EqualFold(s.listen, "off") {
 		return nil, nil, s.listen, daemon.ErrDaemonUnreachable
 	}
-	c, h, err := tryDaemon(ctx, daemon.ClientOptions{BaseURL: "http://" + s.listen, AuthToken: s.authToken})
+	token, err := daemon.ResolveTCPToken(s.authToken, s.dataDir)
+	if err != nil {
+		return nil, nil, s.listen, err
+	}
+	c, h, err := tryDaemon(ctx, daemon.ClientOptions{BaseURL: "http://" + s.listen, AuthToken: token})
 	return c, h, s.listen, err
 }
 

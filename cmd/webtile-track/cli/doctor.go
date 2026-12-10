@@ -79,6 +79,7 @@ func collectDoctorChecks(ctx context.Context, cfg config.Config, s connectSettin
 		checks = append(checks, checkRepository(ctx, ws, dataDir))
 	}
 
+	s.dataDir = dataDir
 	checks = append(checks, checkGit(), checkDaemon(ctx, s))
 	checks = append(checks, checkHarnesses(ctx)...)
 	checks = append(checks, checkUpdateCheck(cfg))

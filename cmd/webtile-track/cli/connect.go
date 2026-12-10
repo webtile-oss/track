@@ -1,0 +1,201 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/webtile-oss/track/internal/brand"
+	"github.com/webtile-oss/track/internal/config"
+	"github.com/webtile-oss/track/internal/daemon"
+	"github.com/webtile-oss/track/internal/model"
+	"github.com/webtile-oss/track/internal/version"
+)
+
+// daemonProbeTimeout bounds one health probe of a daemon endpoint.
+const daemonProbeTimeout = 2 * time.Second
+
+// errLocalEngineUnavailable reports that this build did not link an in-process storage engine.
+var errLocalEngineUnavailable = errors.New("the local storage engine is not linked into this build")
+
+// daemonSpawn overrides detached daemon spawning in daemon.EnsureRunning. Nil uses the real spawn. Tests set it so
+// they never start a real process.
+var daemonSpawn func(ctx context.Context, exe string, args []string, env []string, logPath string) error
+
+// connectFlags holds the flags that select how a command reaches its backend.
+type connectFlags struct {
+	standalone bool
+	socket     string
+	listen     string
+	authToken  string
+}
+
+// bindConnectFlags registers the connection flags on fs. --standalone is registered only when standalone is set,
+// because commands such as stop always talk to the daemon.
+func bindConnectFlags(fs *flag.FlagSet, standalone bool) *connectFlags {
+	cf := &connectFlags{}
+	if standalone {
+		fs.BoolVar(&cf.standalone, "standalone", false, "run the storage engine in this process instead of the shared daemon")
+	}
+	fs.StringVar(&cf.socket, "socket", "", "daemon Unix socket path (default $XDG_RUNTIME_DIR/webtile/track/daemon.sock)")
+	fs.StringVar(&cf.listen, "listen", "", "daemon loopback TCP address host:port, used instead of the socket when --socket is not set (default 127.0.0.1:4245)")
+	fs.StringVar(&cf.authToken, "auth-token", "", "Bearer token for an authenticated daemon (prefer the "+brand.EnvVar("AUTH_TOKEN")+" environment variable)")
+	return cf
+}
+
+// connectSettings is the resolved connection plan of one invocation.
+type connectSettings struct {
+	standalone     bool
+	socket         string
+	socketExplicit bool
+	listen         string
+	authToken      string
+}
+
+// resolve applies flag > environment > default precedence. A TCP address set without an explicit socket selects TCP
+// over the default socket. Windows has no Unix sockets, so it always uses TCP.
+func (cf *connectFlags) resolve(fs *flag.FlagSet, getenv func(string) string) connectSettings {
+	explicit := visitedFlags(fs)
+	envSocket := strings.TrimSpace(getenv(brand.EnvVar("SOCKET")))
+	envListen := strings.TrimSpace(getenv(brand.EnvVar("LISTEN")))
+	envToken := strings.TrimSpace(getenv(brand.EnvVar("AUTH_TOKEN")))
+
+	s := connectSettings{
+		standalone:     cf.standalone,
+		socket:         flagOrEnv(explicit["socket"], strings.TrimSpace(cf.socket), envSocket, daemon.DefaultSocketPath()),
+		socketExplicit: explicit["socket"] || envSocket != "",
+		listen:         flagOrEnv(explicit["listen"], strings.TrimSpace(cf.listen), envListen, config.DefaultListenAddr),
+		authToken:      flagOrEnv(explicit["auth-token"], strings.TrimSpace(cf.authToken), envToken, ""),
+	}
+	if (explicit["listen"] || envListen != "") && !s.socketExplicit {
+		s.socket = ""
+	}
+	if runtime.GOOS == "windows" {
+		s.socket = ""
+	}
+	return s
+}
+
+// ensureOptions builds the daemon.EnsureRunning options for s.
+func (s connectSettings) ensureOptions(logger *slog.Logger) daemon.EnsureOptions {
+	opts := daemon.EnsureOptions{
+		SocketPath: s.socket,
+		ListenAddr: s.listen,
+		AuthToken:  s.authToken,
+		Version:    version.Version,
+		Spawn:      daemonSpawn,
+		Logger:     logger,
+	}
+	if s.socket == "" && s.authToken != "" {
+		// The token travels in the child environment, never on its command line.
+		opts.Env = []string{brand.EnvVar("AUTH_TOKEN") + "=" + s.authToken}
+	}
+	return opts
+}
+
+// connectBackend returns the backend a command should use: the in-process engine for --standalone, otherwise the
+// shared daemon, started on demand. The returned cleanup closes the backend.
+func connectBackend(ctx context.Context, s connectSettings, cfg config.Config, e runEnv) (model.Backend, func() error, error) {
+	if s.standalone {
+		if e.deps.NewLocalBackend == nil {
+			return nil, nil, errLocalEngineUnavailable
+		}
+		b, err := e.deps.NewLocalBackend(cfg)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open local store: %w", err)
+		}
+		return b, b.Close, nil
+	}
+	ep, err := daemon.EnsureRunning(ctx, s.ensureOptions(newLogger(e.stderr, cfg.LogLevel)))
+	if err != nil {
+		return nil, nil, err
+	}
+	c, err := daemon.NewClientFromEndpoint(ep, s.authToken)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c, c.Close, nil
+}
+
+// openBackend loads the configuration, resolves cf, and connects. On failure it reports the problem on stderr and
+// returns the exit code to return; the backend is nil then.
+func openBackend(ctx context.Context, e runEnv, cf *connectFlags, fs *flag.FlagSet) (model.Backend, func() error, int) {
+	cfg, code, ok := loadConfig(e)
+	if !ok {
+		return nil, nil, code
+	}
+	b, done, err := connectBackend(ctx, cf.resolve(fs, e.getenv), cfg, e)
+	if err != nil {
+		return nil, nil, reportError(e.stderr, err)
+	}
+	return b, done, exitOK
+}
+
+// probeDaemon reports a running daemon without starting one. It tries the Unix socket first and then TCP, unless
+// --socket was set explicitly. It returns daemon.ErrDaemonUnreachable when no daemon answers. The caller owns the
+// returned client.
+func probeDaemon(ctx context.Context, s connectSettings) (*daemon.Client, *daemon.HealthResponse, string, error) {
+	if s.socket != "" {
+		c, h, err := tryDaemon(ctx, daemon.ClientOptions{SocketPath: s.socket, AuthToken: s.authToken})
+		if err == nil {
+			return c, h, s.socket, nil
+		}
+		if !errors.Is(err, daemon.ErrDaemonUnreachable) || s.socketExplicit {
+			return nil, nil, s.socket, err
+		}
+	}
+	if strings.EqualFold(s.listen, "off") {
+		return nil, nil, s.listen, daemon.ErrDaemonUnreachable
+	}
+	c, h, err := tryDaemon(ctx, daemon.ClientOptions{BaseURL: "http://" + s.listen, AuthToken: s.authToken})
+	return c, h, s.listen, err
+}
+
+// tryDaemon probes the health endpoint of one daemon target. A responder that does not name this binary is refused.
+func tryDaemon(ctx context.Context, opts daemon.ClientOptions) (*daemon.Client, *daemon.HealthResponse, error) {
+	c, err := daemon.NewClient(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, daemonProbeTimeout)
+	defer cancel()
+	health, err := c.Health(probeCtx)
+	if err != nil {
+		_ = c.Close()
+		return nil, nil, err
+	}
+	if !health.OK || health.Service != brand.BinaryName {
+		_ = c.Close()
+		target := opts.BaseURL
+		if target == "" {
+			target = opts.SocketPath
+		}
+		return nil, nil, fmt.Errorf("the server at %s is not %s", target, brand.BinaryName)
+	}
+	return c, health, nil
+}
+
+// loadConfig reads the WEBTILE_TRACK_* environment into a validated config. An invalid setting is reported on stderr
+// and returns exitUsage with ok false.
+func loadConfig(e runEnv) (config.Config, int, bool) {
+	cfg, err := config.FromEnv(e.getenv)
+	if err != nil {
+		return config.Config{}, usageError(e.stderr, err), false
+	}
+	return cfg, exitOK, true
+}
+
+// newLogger returns a text logger on w at levelText, falling back to info for an unknown level.
+func newLogger(w io.Writer, levelText string) *slog.Logger {
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(levelText)); err != nil {
+		level = slog.LevelInfo
+	}
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: level}))
+}

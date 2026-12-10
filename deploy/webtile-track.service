@@ -1,0 +1,22 @@
+[Unit]
+Description=Webtile Track daemon
+Documentation=https://webtile.sh/track/
+
+[Service]
+ExecStart=%h/.local/bin/webtile-track serve
+Restart=on-failure
+MemoryMax=512M
+MemoryHigh=384M
+TasksMax=128
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes
+RuntimeDirectory=webtile/track
+RuntimeDirectoryMode=0700
+CacheDirectory=webtile/track
+CacheDirectoryMode=0700
+ReadWritePaths=-%h/.local/share/webtile/track
+
+[Install]
+WantedBy=default.target

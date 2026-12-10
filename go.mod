@@ -6,7 +6,6 @@ require (
 	github.com/maruel/panicparse/v2 v2.5.0
 	github.com/modelcontextprotocol/go-sdk v1.9.0
 	golang.org/x/sys v0.51.0
-	modernc.org/libc v1.80.1
 	modernc.org/sqlite v1.64.0
 )
 
@@ -23,6 +22,7 @@ require (
 	golang.org/x/oauth2 v0.35.0 // indirect
 	golang.org/x/sync v0.24.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
+	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )

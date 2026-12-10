@@ -44,7 +44,7 @@ func Ingest(ctx context.Context, st model.Store, card model.Card, anchors []mode
 	if strings.TrimSpace(card.ID) == "" {
 		return Outcome{}, terr.New(terr.CodeInvalidRequest, "card id is required")
 	}
-	if reasons := safety.DetectInjection(cardTexts(card)...); len(reasons) > 0 {
+	if reasons := safety.DetectInjection(safety.CardTexts(card, anchors...)...); len(reasons) > 0 {
 		return quarantine(ctx, st, card, reasons)
 	}
 
@@ -87,20 +87,6 @@ func quarantine(ctx context.Context, st model.Store, card model.Card, reasons []
 		return Outcome{}, fmt.Errorf("quarantine card %s: %w", card.ID, err)
 	}
 	return Outcome{Quarantined: true, Reasons: reasons, Redactions: redactions + hintRedactions}, nil
-}
-
-// cardTexts returns the free-text fields that injection heuristics screen.
-func cardTexts(card model.Card) []string {
-	texts := []string{
-		card.Title,
-		card.Signature.ErrorPattern,
-		card.RootCause,
-		card.FixPattern,
-		card.Verify.Repro,
-		card.Verify.Confirm,
-	}
-	texts = append(texts, card.DeadEnds...)
-	return append(texts, card.BlastRadius...)
 }
 
 // stableID returns prefix followed by the first stableIDHexLen hexadecimal characters of the SHA-256

@@ -154,7 +154,7 @@ func importJSONLFile(ctx context.Context, st model.Store, p string) (model.Impor
 			stats.Skipped++
 			continue
 		}
-		if reasons := safety.DetectInjection(cardTexts(rec.Card)...); len(reasons) > 0 {
+		if reasons := safety.DetectInjection(safety.CardTexts(rec.Card, rec.Anchors...)...); len(reasons) > 0 {
 			if _, err := quarantine(ctx, st, rec.Card, reasons); err != nil {
 				return model.ImportStats{}, err
 			}

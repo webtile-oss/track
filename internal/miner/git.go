@@ -164,7 +164,7 @@ func isControl(r rune) bool {
 
 // readHistory runs one bounded git log and parses every non-merge commit with its numstat file list.
 func readHistory(ctx context.Context, repoRoot string, opts GitOptions) ([]commit, error) {
-	args := []string{"-c", "core.quotePath=false", "log", "--no-merges", "--no-color", "--no-ext-diff", "--no-renames",
+	args := []string{"-c", "core.quotePath=false", "log", "--no-merges", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
 		"--numstat", "-n", strconv.Itoa(opts.MaxCommits),
 		"--format=" + recordSep + "%H" + unitSep + "%cI" + unitSep + "%s" + unitSep + "%b" + groupSep}
 	if opts.Since != "" {
@@ -353,7 +353,7 @@ func sharesFile(a, b []string) bool {
 // mineFixCommit builds and ingests the mined card for one fix commit. A commit whose patch cannot be
 // read, or whose diff keeps no production or test hunk, is counted as skipped.
 func mineFixCommit(ctx context.Context, repoRoot string, st model.Store, opts GitOptions, c commit, deadEnds []string, coupling coupledEdges, result *GitResult) error {
-	patch, err := freshness.RunGit(ctx, repoRoot, opts.Timeout, maxPatchBytes, "show", "--format=", "--no-color", "--no-ext-diff", "--no-renames", "-p", c.sha)
+	patch, err := freshness.RunGit(ctx, repoRoot, opts.Timeout, maxPatchBytes, "show", "--format=", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-p", c.sha)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr

@@ -160,6 +160,24 @@ func recordIsValid(rec jsonlRecord) bool {
 	return validateCard(rec.Card) == nil && validateAnchors(rec.Card.ID, rec.Anchors) == nil
 }
 
+// untrustedImportCard returns card with every trust field that an imported file may not assert reset to its
+// untrusted state. The source becomes import, a verified tier is clamped to draft, the outcome counters and
+// last_verified_at are zeroed, and freshness becomes fresh with no drift reason. An imported file is teammate
+// input, so trust is earned in this store by feedback, never claimed by the file. Supersession is kept as written.
+func untrustedImportCard(card model.Card) model.Card {
+	out := card
+	out.Source = model.SourceImport
+	if out.Tier == model.TierVerified {
+		out.Tier = model.TierDraft
+	}
+	out.Provenance.WorkedCount = 0
+	out.Provenance.FailedCount = 0
+	out.Provenance.LastVerifiedAt = time.Time{}
+	out.Provenance.Freshness = model.FreshnessFresh
+	out.Provenance.DriftReason = ""
+	return out
+}
+
 // importRecord stores one record inside tx and reports what happened to it. Validation failures are
 // skipped, not errors. Only database failures are returned as errors.
 func importRecord(ctx context.Context, tx *sql.Tx, rec jsonlRecord, now time.Time) (importOutcome, error) {
@@ -183,7 +201,7 @@ func importRecord(ctx context.Context, tx *sql.Tx, rec jsonlRecord, now time.Tim
 			return duplicateRecord, nil
 		}
 	}
-	card := prepareCard(rec.Card, now)
+	card := prepareCard(untrustedImportCard(rec.Card), now)
 	anchors := anchorsFor(card.ID, rec.Anchors)
 	next := storedCard{Card: card, Doc: resolveDoc(model.SearchDocument(rec.Doc), card, anchors)}
 	if err := writeCard(ctx, tx, next, anchors); err != nil {

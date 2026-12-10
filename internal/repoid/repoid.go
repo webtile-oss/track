@@ -122,7 +122,8 @@ func locateGit(ctx context.Context, dir string) (gitLocation, bool, error) {
 	defer cancel()
 	cmd := exec.CommandContext(gitCtx, "git", "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir")
 	cmd.Dir = dir
-	cmd.Env = scrubbedEnv(os.Environ())
+	// GIT_OPTIONAL_LOCKS=0 keeps this read-only probe from writing the index or taking optional locks.
+	cmd.Env = append(scrubbedEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0")
 	cmd.WaitDelay = gitWaitDelay
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout

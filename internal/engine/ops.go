@@ -28,7 +28,16 @@ const (
 	inspectModeQuarantine = "quarantine"
 	defaultInspectLimit   = 20
 	maxInspectLimit       = 100
+	// maxQuarantinePayloadRunes bounds the quarantined payload that Inspect returns, so that a blocked
+	// prompt-injection block is never replayed in full.
+	maxQuarantinePayloadRunes = 240
 )
+
+// flattenPayload joins the whitespace-separated words of text into one line of at most maxQuarantinePayloadRunes
+// runes.
+func flattenPayload(text string) string {
+	return truncateRunes(strings.Join(strings.Fields(text), " "), maxQuarantinePayloadRunes)
+}
 
 // Feedback records whether a retrieved card worked, failed, is stale, or did not apply. The response carries the
 // updated trust counts, the Wilson lower bound, and the freshness. A stale outcome takes effect at once, so later
@@ -65,7 +74,8 @@ func (s *Service) Feedback(ctx context.Context, req model.FeedbackRequest) (*mod
 
 // Inspect serves one of four views. Mode "card" returns one card with its anchors and outcomes, "drafts" lists
 // unrefined draft cards, "stats" reports store statistics, and "quarantine" lists blocked inputs. An empty mode is
-// "card" when an ID is given and "stats" otherwise.
+// "card" when an ID is given and "stats" otherwise. The response is always advisory. Quarantined payloads are
+// flattened to one line of at most maxQuarantinePayloadRunes runes, so a blocked injection is never replayed whole.
 func (s *Service) Inspect(ctx context.Context, req model.InspectRequest) (*model.InspectResponse, error) {
 	id := strings.TrimSpace(req.ID)
 	mode := strings.TrimSpace(req.Mode)
@@ -86,7 +96,7 @@ func (s *Service) Inspect(ctx context.Context, req model.InspectRequest) (*model
 		return nil, err
 	}
 	defer l.release()
-	res := &model.InspectResponse{RepoID: l.ident.ID}
+	res := &model.InspectResponse{RepoID: l.ident.ID, Advisory: true}
 	switch mode {
 	case inspectModeCard:
 		if id == "" {
@@ -113,6 +123,9 @@ func (s *Service) Inspect(ctx context.Context, req model.InspectRequest) (*model
 		items, err := l.st.ListQuarantine(ctx, limit)
 		if err != nil {
 			return nil, err
+		}
+		for i := range items {
+			items[i].Payload = flattenPayload(items[i].Payload)
 		}
 		res.Quarantine = items
 	default:
@@ -173,7 +186,8 @@ func (s *Service) Mine(ctx context.Context, req model.MineRequest) (*model.MineR
 
 // Export writes every card as JSON Lines. Without a path the lines are returned inline in Data. With a path they are
 // written atomically to that file, where a relative path resolves against the repository root and parent directories
-// must already exist. A path that contains ".." is refused, and an existing file is replaced.
+// must already exist. The file must lie inside the repository root or the exports directory under the data root, and
+// a path with ".." segments, a symbolic link, or a directory is refused. An existing regular file is replaced.
 func (s *Service) Export(ctx context.Context, req model.ExportRequest) (*model.ExportResponse, error) {
 	rawPath := strings.TrimSpace(req.Path)
 	l, err := s.acquire(ctx, req.Workspace)
@@ -190,7 +204,7 @@ func (s *Service) Export(ctx context.Context, req model.ExportRequest) (*model.E
 		}
 		return &model.ExportResponse{RepoID: l.ident.ID, Count: count, Data: buf.String()}, nil
 	}
-	target, err := resolveExportPath(l.ident.Root, rawPath)
+	target, err := s.resolveExportPath(l.ident.Root, rawPath)
 	if err != nil {
 		return nil, err
 	}
@@ -201,32 +215,6 @@ func (s *Service) Export(ctx context.Context, req model.ExportRequest) (*model.E
 		return nil, err
 	}
 	return &model.ExportResponse{RepoID: l.ident.ID, Count: count, Path: target}, nil
-}
-
-// resolveExportPath validates an export destination and returns its absolute, cleaned form. A relative path
-// resolves against root. The path must not contain NUL or ".." segments, its parent directory must exist, and it
-// must not name a directory.
-func resolveExportPath(root, raw string) (string, error) {
-	if strings.ContainsRune(raw, 0) {
-		return "", terr.New(terr.CodeInvalidRequest, "export path must not contain NUL")
-	}
-	for seg := range strings.FieldsFuncSeq(raw, func(r rune) bool { return r == '/' || r == '\\' }) {
-		if seg == ".." {
-			return "", terr.New(terr.CodeInvalidRequest, "export path must not contain '..' segments")
-		}
-	}
-	target := raw
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(root, target)
-	}
-	target = filepath.Clean(target)
-	if info, err := os.Stat(filepath.Dir(target)); err != nil || !info.IsDir() {
-		return "", terr.New(terr.CodeInvalidRequest, fmt.Sprintf("export parent directory %s does not exist", filepath.Dir(target)))
-	}
-	if info, err := os.Lstat(target); err == nil && info.IsDir() {
-		return "", terr.New(terr.CodeInvalidRequest, fmt.Sprintf("export path %s is a directory", target))
-	}
-	return target, nil
 }
 
 // writeExportFile writes the export produced by write to a temporary file beside target and renames it into place,
@@ -259,8 +247,9 @@ func writeExportFile(ctx context.Context, target string, write func(io.Writer) (
 	return count, nil
 }
 
-// Import reads cards from a file in one of the accepted formats and stores them through the ingest pipeline. The
-// path is required. A relative path resolves against the repository root, and the format defaults to auto.
+// Import reads cards from a file or directory in one of the accepted formats and stores them through the ingest
+// pipeline. The path is required. A relative path resolves against the repository root. The source must lie inside
+// the repository root or the exports directory under the data root, and the format defaults to auto.
 func (s *Service) Import(ctx context.Context, req model.ImportRequest) (*model.ImportResponse, error) {
 	path := strings.TrimSpace(req.Path)
 	if path == "" {
@@ -283,7 +272,11 @@ func (s *Service) Import(ctx context.Context, req model.ImportRequest) (*model.I
 		return nil, err
 	}
 	defer l.release()
-	stats, err := miner.ImportFiles(ctx, l.ident.Root, l.st, format, path)
+	source, err := s.resolveImportSource(l.ident.Root, path)
+	if err != nil {
+		return nil, err
+	}
+	stats, err := miner.ImportFiles(ctx, l.ident.Root, l.st, format, source)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, terr.Wrap(terr.CodeNotFound, fmt.Sprintf("import path %s does not exist", path), err)

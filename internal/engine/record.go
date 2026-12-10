@@ -104,7 +104,7 @@ func (s *Service) record(ctx context.Context, l *lease, req model.RecordRequest,
 	}
 
 	redactions += safety.ScrubCard(&card)
-	if reasons := safety.DetectInjection(cardTexts(card)...); len(reasons) > 0 {
+	if reasons := safety.DetectInjection(safety.CardTexts(card, anchors...)...); len(reasons) > 0 {
 		qid, scrubbed, err := s.quarantine(ctx, l, card, reasons)
 		if err != nil {
 			return nil, err
@@ -238,21 +238,6 @@ func (s *Service) quarantine(ctx context.Context, l *lease, card model.Card, rea
 		return "", 0, err
 	}
 	return id, n + m, nil
-}
-
-// cardTexts returns the free-text fields that prompt-injection screening reads.
-func cardTexts(card model.Card) []string {
-	texts := []string{
-		card.Title,
-		card.Signature.ErrorPattern,
-		card.RootCause,
-		card.FixPattern,
-		card.Verify.Repro,
-		card.Verify.Confirm,
-	}
-	texts = append(texts, card.Signature.Symbols...)
-	texts = append(texts, card.DeadEnds...)
-	return append(texts, card.BlastRadius...)
 }
 
 // newCardID returns a new random card ID.

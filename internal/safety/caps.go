@@ -24,27 +24,33 @@ const (
 	maxDeadEndRunes      = 200
 	maxBlastRadius       = 8
 	maxBlastRadiusRunes  = 200
+	maxDiagCodeRunes     = 64
+	maxCategoryRunes     = 64
+	maxSymbolRunes       = 200
 )
 
 // truncationMarker is appended to any text that EnforceCaps cuts to fit its rune cap.
 const truncationMarker = "..."
 
 // EnforceCaps enforces the Pattern Card field caps on card in place. Text fields are cut at a rune
-// boundary so that they, including the "..." marker, fit their caps. The lists dead_ends and
-// blast_radius are capped per entry and by count. The lists files and symbols are capped by count only.
-// Every list drops blank entries and duplicates, keeping first occurrences. A nil card is ignored.
+// boundary so that they, including the "..." marker, fit their caps. The diagnostic code and category
+// are cut to their rune caps, and each symbol to its own cap. The lists dead_ends and blast_radius are
+// capped per entry and by count. The list symbols is capped per entry and by count, and files by count
+// only. Every list drops blank entries and duplicates, keeping first occurrences. A nil card is ignored.
 func EnforceCaps(card *model.Card) {
 	if card == nil {
 		return
 	}
 	card.Title = truncateRunes(card.Title, maxTitleRunes)
 	card.Signature.ErrorPattern = truncateRunes(card.Signature.ErrorPattern, maxErrorPatternRunes)
+	card.Signature.DiagCode = truncateRunes(card.Signature.DiagCode, maxDiagCodeRunes)
+	card.Signature.Category = truncateRunes(card.Signature.Category, maxCategoryRunes)
 	card.RootCause = truncateRunes(card.RootCause, maxRootCauseRunes)
 	card.FixPattern = truncateRunes(card.FixPattern, maxFixPatternRunes)
 	card.Verify.Repro = truncateRunes(card.Verify.Repro, maxVerifyRunes)
 	card.Verify.Confirm = truncateRunes(card.Verify.Confirm, maxVerifyRunes)
 	card.Signature.Files = capItems(card.Signature.Files, maxFiles)
-	card.Signature.Symbols = capItems(card.Signature.Symbols, maxSymbols)
+	card.Signature.Symbols = capTextItems(card.Signature.Symbols, maxSymbols, maxSymbolRunes)
 	card.DeadEnds = capTextItems(card.DeadEnds, maxDeadEnds, maxDeadEndRunes)
 	card.BlastRadius = capTextItems(card.BlastRadius, maxBlastRadius, maxBlastRadiusRunes)
 }

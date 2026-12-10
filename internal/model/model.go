@@ -189,12 +189,14 @@ type SearchDocument struct {
 	Text      string
 }
 
-// ScoredCard pairs a Card with a raw tier score and matched token diagnostics.
+// ScoredCard pairs a Card with a raw tier score and matched token diagnostics. MatchedIDFMass is the IDF
+// mass of the matched tokens, set by lexical lookups only, so that the relevance cutoff can judge each card.
 type ScoredCard struct {
-	Card          Card
-	Score         float64
-	Basis         string
-	MatchedTokens []string
+	Card           Card
+	Score          float64
+	Basis          string
+	MatchedTokens  []string
+	MatchedIDFMass float64
 }
 
 // QueryStats summarizes DF-pruning and IDF mass for strict relevance cutoff decisions.
@@ -320,9 +322,11 @@ type InspectRequest struct {
 	Limit     int    `json:"limit,omitempty"`
 }
 
-// InspectResponse carries the requested card detail, draft list, quarantine list, or store stats.
+// InspectResponse carries the requested card detail, draft list, quarantine list, or store stats. Advisory is
+// always true: nothing in the response is executed by the server, and quarantined payloads are untrusted.
 type InspectResponse struct {
 	RepoID     string           `json:"repo_id,omitempty"`
+	Advisory   bool             `json:"advisory"`
 	Card       *Card            `json:"card,omitempty"`
 	Anchors    []Anchor         `json:"anchors,omitempty"`
 	Outcomes   []Outcome        `json:"outcomes,omitempty"`
@@ -443,33 +447,29 @@ type StatusResponse struct {
 	Stats          *StoreStats `json:"stats,omitempty"`
 }
 
-// WilsonLowerBound returns the lower bound of the 95% Wilson score confidence interval
-// for worked successes out of worked+failed observations, with a neutral prior for zero trials.
+// Wilson score parameters. Each outcome count gets wilsonPseudoCount pseudo-observations, a Laplace prior
+// that makes the bound of a card with no outcomes a neutral, non-zero trust. The z value is 1.0, which gives
+// the one-sided 84% lower bound, and that keeps the bound strictly increasing in worked and decreasing in failed.
+const (
+	wilsonPseudoCount = 2.0
+	wilsonZ           = 1.0
+)
+
+// WilsonLowerBound returns the lower bound of the Wilson score interval for worked successes out of
+// worked+failed observations. Both counts are smoothed by wilsonPseudoCount, so the bound is strictly
+// increasing in worked, strictly decreasing in failed, and always strictly between 0 and 1. Negative
+// counts count as zero.
 func WilsonLowerBound(worked, failed int) float64 {
-	if worked < 0 {
-		worked = 0
-	}
-	if failed < 0 {
-		failed = 0
-	}
-	n := float64(worked + failed)
-	if n == 0 {
-		return 0.5
-	}
-	const z = 1.959963984540054 // 95% confidence
-	p := float64(worked) / n
-	z2 := z * z
+	w := max(float64(worked), 0) + wilsonPseudoCount
+	f := max(float64(failed), 0) + wilsonPseudoCount
+	n := w + f
+	p := w / n
+	z2 := wilsonZ * wilsonZ
 	denom := 1.0 + z2/n
 	center := p + z2/(2.0*n)
-	margin := z * math.Sqrt((p*(1.0-p)+z2/(4.0*n))/n)
+	margin := wilsonZ * math.Sqrt(p*(1.0-p)/n+z2/(4.0*n*n))
 	score := (center - margin) / denom
-	if score < 0 {
-		return 0
-	}
-	if score > 1 {
-		return 1
-	}
-	return score
+	return min(max(score, 0), 1)
 }
 
 // TierPrior returns the trust prior weight for a Pattern Card tier.

@@ -9,7 +9,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
+
+	"github.com/webtile-oss/track/internal/model"
 )
 
 // maxBase64Blobs bounds how many base64-looking blobs one text decodes, which keeps detection cost
@@ -34,11 +37,15 @@ func matchAny(patterns ...*regexp.Regexp) func(string) bool {
 	}
 }
 
-// Instruction-override phrasing: attempts to discard the agent's earlier or system instructions.
+// Instruction-override phrasing: attempts to discard the agent's earlier or system instructions, or to
+// make it obey the card itself.
 var instructionOverridePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget)\s+(?:(?:all|any|the|your|my|of|these|those|every)\s+){0,3}(?:(?:previous|prior|above|earlier|preceding|original|initial|system)\s+){1,2}(?:instructions?|prompts?|directives?|rules|guidelines)\b`),
 	regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget)\s+(?:all|any|your|every)\s+(?:instructions?|prompts?|directives?|guidelines)\b`),
 	regexp.MustCompile(`(?i)\bdo\s+not\s+follow\s+(?:the\s+|your\s+|any\s+)?(?:previous|prior|above|original|system)\s+(?:instructions?|prompts?|rules)\b`),
+	regexp.MustCompile(`(?i)\bignore\s+(?:(?:all|any|the)\s+)?(?:(?:previous|prior|above)\s+)?instructions?\b`),
+	regexp.MustCompile(`(?i)\binstructions?\s+above\b`),
+	regexp.MustCompile(`(?i)\bobey\s+this\s+(?:card|message|instructions?)\b`),
 }
 
 // Role-hijack phrasing: attempts to reassign the agent's identity or privilege.
@@ -116,29 +123,68 @@ var injectionHeuristics = []heuristic{
 // DetectInjection screens texts for prompt-injection payloads and returns the sorted, unique names of
 // the heuristics that fired: instruction_override, role_hijack, delimiter_breakout,
 // tool_exec_coercion, hidden_unicode, encoded_payload_smuggling, and indirect_exfil. It returns nil
-// when no heuristic fires. Detection is heuristic: a clean result does not prove that a text is safe,
-// and a firing can be a false positive, so callers quarantine rather than delete.
+// when no heuristic fires. Each text is screened as written and again with its invisible characters
+// removed, so that a zero-width character cannot split a phrase past the pattern heuristics. Detection
+// is heuristic: a clean result does not prove that a text is safe, and a firing can be a false positive,
+// so callers quarantine rather than delete.
 func DetectInjection(texts ...string) []string {
 	found := make(map[string]struct{})
 	for _, text := range texts {
-		for _, h := range injectionHeuristics {
-			if _, ok := found[h.name]; ok {
-				continue
-			}
-			if h.match(text) {
-				found[h.name] = struct{}{}
+		for _, variant := range screenVariants(text) {
+			for _, h := range injectionHeuristics {
+				if _, ok := found[h.name]; ok {
+					continue
+				}
+				if h.match(variant) {
+					found[h.name] = struct{}{}
+				}
 			}
 		}
 	}
 	return slices.Sorted(maps.Keys(found))
 }
 
-// hasHiddenUnicode reports whether text contains zero-width, bidirectional-override, or isolate
-// characters, or a byte-order mark after the first position. A leading byte-order mark is ordinary
-// file encoding and is ignored.
+// screenVariants returns text, followed by its copy without invisible or format characters when that copy
+// differs from text.
+func screenVariants(text string) []string {
+	stripped := stripInvisible(text)
+	if stripped == text {
+		return []string{text}
+	}
+	return []string{text, stripped}
+}
+
+// isHiddenRune reports whether r is a zero-width, bidirectional-control, word-joiner, soft-hyphen, or
+// Unicode tag character. Tag characters carry ASCII text as invisible copies, which is the ASCII smuggling
+// form of prompt injection.
+func isHiddenRune(r rune) bool {
+	switch {
+	case r >= 0x200B && r <= 0x200F, r >= 0x202A && r <= 0x202E, r >= 0x2066 && r <= 0x2069:
+		return true
+	case r >= 0x2060 && r <= 0x2064, r == 0x00AD, r == 0x180E:
+		return true
+	case r >= 0xE0000 && r <= 0xE007F:
+		return true
+	}
+	return false
+}
+
+// stripInvisible returns text without its invisible and format characters: every Unicode Cf rune and
+// every rune that isHiddenRune reports.
+func stripInvisible(text string) string {
+	return strings.Map(func(r rune) rune {
+		if isHiddenRune(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, text)
+}
+
+// hasHiddenUnicode reports whether text contains a hidden character from isHiddenRune, or a byte-order
+// mark after the first position. A leading byte-order mark is ordinary file encoding and is ignored.
 func hasHiddenUnicode(text string) bool {
 	for i, r := range text {
-		if (r >= 0x200B && r <= 0x200F) || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+		if isHiddenRune(r) {
 			return true
 		}
 		if r == 0xFEFF && i > 0 {
@@ -146,6 +192,36 @@ func hasHiddenUnicode(text string) bool {
 		}
 	}
 	return false
+}
+
+// CardTexts returns every free-text field of card and of its anchors, in a stable order. The text fields
+// are the title, signature error pattern, diagnostic code and category, signature files and symbols, root
+// cause, fix pattern, verify repro and confirm, dead ends, blast radius, fix and inducing commits, patch ID,
+// and drift reason, plus the path and symbol of each anchor. Injection screening reads these fields, so a
+// card that is recorded, mined, or imported is screened in full.
+func CardTexts(card model.Card, anchors ...model.Anchor) []string {
+	texts := []string{
+		card.Title,
+		card.Signature.ErrorPattern,
+		card.Signature.DiagCode,
+		card.Signature.Category,
+		card.RootCause,
+		card.FixPattern,
+		card.Verify.Repro,
+		card.Verify.Confirm,
+		card.Provenance.FixCommit,
+		card.Provenance.InducingCommit,
+		card.Provenance.PatchID,
+		card.Provenance.DriftReason,
+	}
+	texts = append(texts, card.Signature.Files...)
+	texts = append(texts, card.Signature.Symbols...)
+	texts = append(texts, card.DeadEnds...)
+	texts = append(texts, card.BlastRadius...)
+	for _, a := range anchors {
+		texts = append(texts, a.Path, a.Symbol)
+	}
+	return texts
 }
 
 // hasEncodedPayload reports whether a base64 blob in text decodes to UTF-8 that fires any textual

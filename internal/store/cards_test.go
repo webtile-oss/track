@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"testing"
@@ -170,7 +171,7 @@ func TestUpsertReplacesCardWithSameID(t *testing.T) {
 	}
 }
 
-func TestPatchIDDeduplicatesAndIncrementsWorkedCount(t *testing.T) {
+func TestPatchIDDeduplicatesWithoutRaisingWorkedCount(t *testing.T) {
 	s := openTestStore(t)
 	ctx := t.Context()
 	a := testCard("pat_patch_a")
@@ -189,8 +190,8 @@ func TestPatchIDDeduplicatesAndIncrementsWorkedCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCard: %v", err)
 	}
-	if got.Provenance.WorkedCount != 1 {
-		t.Fatalf("worked_count = %d, want 1", got.Provenance.WorkedCount)
+	if got.Provenance.WorkedCount != 0 {
+		t.Fatalf("worked_count = %d after a duplicate merge, want 0: only feedback raises trust", got.Provenance.WorkedCount)
 	}
 	if got.Provenance.LastVerifiedAt.IsZero() {
 		t.Fatalf("last_verified_at not set on dedupe")
@@ -574,4 +575,49 @@ func cardIDs(cards []model.Card) []string {
 		ids = append(ids, c.ID)
 	}
 	return ids
+}
+
+// TestThreeDuplicateMergesKeepCountsHonestAndFieldCaps merges three duplicates of one card. The merges must neither
+// inflate worked_count nor let the list fields grow past their caps, and an explicit worked outcome must survive them.
+func TestThreeDuplicateMergesKeepCountsHonestAndFieldCaps(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+	base := testCard("pat_dup_base")
+	base.Provenance.PatchID = "patch-dup"
+	mustUpsert(t, s, base, testAnchors(), model.SearchDocument{Text: "dup base"})
+	if _, err := s.RecordOutcome(ctx, "pat_dup_base", model.OutcomeWorked, "run-1"); err != nil {
+		t.Fatalf("RecordOutcome: %v", err)
+	}
+
+	for round := range 3 {
+		dup := testCard(fmt.Sprintf("pat_dup_%d", round))
+		dup.Provenance.PatchID = "patch-dup"
+		for i := range 8 {
+			dup.DeadEnds = append(dup.DeadEnds, fmt.Sprintf("dead end %d-%d", round, i))
+			dup.BlastRadius = append(dup.BlastRadius, fmt.Sprintf("blast %d-%d", round, i))
+			dup.Signature.Files = append(dup.Signature.Files, fmt.Sprintf("pkg/f%d-%d.go", round, i))
+			dup.Signature.Symbols = append(dup.Signature.Symbols, fmt.Sprintf("Sym%d-%d", round, i))
+		}
+		id, deduplicated := mustUpsert(t, s, dup, testAnchors(), model.SearchDocument{Text: "dup round"})
+		if !deduplicated || id != "pat_dup_base" {
+			t.Fatalf("round %d: UpsertCard = (%q, %v), want a merge into pat_dup_base", round, id, deduplicated)
+		}
+	}
+
+	got := mustGet(t, s, "pat_dup_base")
+	if got.Provenance.WorkedCount != 1 {
+		t.Fatalf("worked_count = %d after three merges, want the explicit feedback count 1", got.Provenance.WorkedCount)
+	}
+	if n := len(got.DeadEnds); n > 6 {
+		t.Fatalf("dead ends = %d after merges, want at most 6", n)
+	}
+	if n := len(got.BlastRadius); n > 8 {
+		t.Fatalf("blast radius = %d after merges, want at most 8", n)
+	}
+	if n := len(got.Signature.Files); n > 12 {
+		t.Fatalf("files = %d after merges, want at most 12", n)
+	}
+	if n := len(got.Signature.Symbols); n > 16 {
+		t.Fatalf("symbols = %d after merges, want at most 16", n)
+	}
 }

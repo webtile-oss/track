@@ -148,12 +148,11 @@ func (s *Service) textTiers(ctx context.Context, l *lease, query string, tokens 
 			return nil, nil, err
 		}
 		rows = len(hits)
-		if massCovered(qstats, s.cfg.MinIDFMassRatio) {
-			queryTokens := tokenSet(tokens)
-			lexical = filterScored(hits, func(sc model.ScoredCard) bool {
-				return sharesAnchor(sc.Card, queryTokens) || len(sc.MatchedTokens) >= 2
-			})
-		}
+		queryTokens := tokenSet(tokens)
+		lexical = filterScored(hits, func(sc model.ScoredCard) bool {
+			return massCovered(sc.MatchedIDFMass, qstats, s.cfg.MinIDFMassRatio) &&
+				(sharesAnchor(sc.Card, queryTokens) || len(sc.MatchedTokens) >= 2)
+		})
 	}
 
 	var trigram []model.ScoredCard
@@ -171,10 +170,11 @@ func (s *Service) textTiers(ctx context.Context, l *lease, query string, tokens 
 	return lexical, trigram, nil
 }
 
-// massCovered reports whether the best card of a lexical query covers at least ratio of the query's total IDF
-// mass. A query without mass is not gated.
-func massCovered(q model.QueryStats, ratio float64) bool {
-	return q.TotalIDFMass <= 0 || q.MatchedIDFMass >= ratio*q.TotalIDFMass
+// massCovered reports whether a card whose matched tokens carry matched IDF mass covers at least ratio of the
+// query's total IDF mass. A query without mass is not gated. The test runs per card, so a card that shares only a
+// generic token with the query cannot ride along on another card's strong match.
+func massCovered(matched float64, q model.QueryStats, ratio float64) bool {
+	return q.TotalIDFMass <= 0 || matched >= ratio*q.TotalIDFMass
 }
 
 // sharesAnchor reports whether the signature, symbols, or files of card share a token with the query.
@@ -257,8 +257,12 @@ func scoredCandidates(hits []model.ScoredCard) []candidate {
 // in score order, with ties broken by card ID.
 func (s *Service) rankCandidates(ctx context.Context, l *lease, cands []candidate, includeStale bool, limit int, boost map[string]bool) ([]model.RetrievedCard, error) {
 	var out []model.RetrievedCard
+	if len(cands) == 0 {
+		return nil, nil
+	}
+	head := s.repoHead(ctx, l.ident.Root)
 	for _, c := range cands {
-		card, _, err := s.liveCheck(ctx, l, c.card)
+		card, _, err := s.liveCheck(ctx, l, c.card, head)
 		if err != nil {
 			return nil, err
 		}
@@ -292,13 +296,13 @@ func (s *Service) rankCandidates(ctx context.Context, l *lease, cands []candidat
 }
 
 // liveCheck recomputes the freshness of card from git history and anchor content, persists a change, and returns
-// the updated card with its anchors.
-func (s *Service) liveCheck(ctx context.Context, l *lease, card model.Card) (model.Card, []model.Anchor, error) {
+// the updated card with its anchors. head is the commit HEAD names in the repository, as repoHead returns it.
+func (s *Service) liveCheck(ctx context.Context, l *lease, card model.Card, head string) (model.Card, []model.Anchor, error) {
 	_, anchors, _, err := l.st.GetCard(ctx, card.ID)
 	if err != nil {
 		return card, nil, err
 	}
-	fresh, drift := s.checker.CheckCard(ctx, l.ident.Root, card, anchors)
+	fresh, drift := s.freshnessOf(ctx, l.ident.Root, head, card, anchors)
 	if fresh != card.Provenance.Freshness || drift != card.Provenance.DriftReason {
 		if err := l.st.UpdateFreshness(ctx, card.ID, fresh, drift); err != nil {
 			return card, nil, err

@@ -275,10 +275,11 @@ func (s *SQLiteStore) LookupLexical(ctx context.Context, tokens []string, limit 
 		}
 		stats.MatchedIDFMass = max(stats.MatchedIDFMass, mass)
 		out = append(out, model.ScoredCard{
-			Card:          h.stored.Card,
-			Score:         h.score,
-			Basis:         basis,
-			MatchedTokens: matched,
+			Card:           h.stored.Card,
+			Score:          h.score,
+			Basis:          basis,
+			MatchedTokens:  matched,
+			MatchedIDFMass: mass,
 		})
 	}
 	return out, stats, nil

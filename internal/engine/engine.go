@@ -87,6 +87,7 @@ type Service struct {
 	now      func() time.Time
 	logger   *slog.Logger
 	checker  *freshness.Checker
+	verdicts *verdictCache
 	pool     *storePool
 	episodes *episodeTracker
 	passes   *passCache
@@ -107,6 +108,7 @@ func NewService(cfg config.Config, opts ...Option) *Service {
 		}
 	}
 	s.checker = freshness.NewChecker(cfg)
+	s.verdicts = newVerdictCache()
 	s.pool = newStorePool(cfg.MaxOpenStores, s.logger)
 	s.episodes = newEpisodeTracker(cfg.EpisodeTTL, s.now)
 	s.passes = newPassCache(cfg.EpisodeTTL, s.now)
@@ -186,8 +188,9 @@ func (s *Service) leaseFor(ctx context.Context, ident repoid.Identity) (*lease, 
 	return &lease{ident: ident, dbPath: dbPath, st: entry.st, pool: s.pool, entry: entry}, nil
 }
 
-// dbPath returns the SQLite file that holds the Pattern Cards of repoID.
-func (s *Service) dbPath(repoID string) (string, error) {
+// dataRoot returns the absolute data directory that holds the repository stores and the exports directory.
+// WithDataDir takes precedence; otherwise the configured or OS-default directory is used.
+func (s *Service) dataRoot() (string, error) {
 	dir := s.dataDir
 	if dir == "" {
 		resolved, err := s.cfg.ResolveDataDir(os.Getenv)
@@ -195,6 +198,19 @@ func (s *Service) dbPath(repoID string) (string, error) {
 			return "", terr.Wrap(terr.CodeStoreUnavailable, "resolve data directory", err)
 		}
 		dir = resolved
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", terr.Wrap(terr.CodeStoreUnavailable, "resolve data directory", err)
+	}
+	return abs, nil
+}
+
+// dbPath returns the SQLite file that holds the Pattern Cards of repoID.
+func (s *Service) dbPath(repoID string) (string, error) {
+	dir, err := s.dataRoot()
+	if err != nil {
+		return "", err
 	}
 	return config.RepoDBPath(dir, repoID), nil
 }

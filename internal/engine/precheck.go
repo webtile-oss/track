@@ -62,8 +62,12 @@ func (s *Service) precheckFiles(ctx context.Context, l *lease, files []string, i
 	}
 
 	perFile := make(map[string][]model.PrecheckWarning)
+	var head string
+	if len(cards) > 0 {
+		head = s.repoHead(ctx, l.ident.Root)
+	}
 	for _, c := range cards {
-		card, anchors, err := s.liveCheck(ctx, l, c)
+		card, anchors, err := s.liveCheck(ctx, l, c, head)
 		if err != nil {
 			return nil, err
 		}

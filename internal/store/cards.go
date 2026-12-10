@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/webtile-oss/track/internal/model"
+	"github.com/webtile-oss/track/internal/safety"
 	"github.com/webtile-oss/track/internal/terr"
 )
 
@@ -526,7 +527,9 @@ func findActiveByPatch(ctx context.Context, q dbtx, patchID string) (string, boo
 }
 
 // mergeCard applies a deduplicated record to the stored card it matched. The stored PatchID and
-// created_at win. worked_count increases by one and last_verified_at becomes now.
+// created_at win. The merged lists are capped by safety.EnforceCaps, so repeated merges cannot grow a card past
+// its field caps. worked_count is never raised by a merge: only feedback that a card worked raises trust, so the
+// count keeps the larger of the stored and incoming values. last_verified_at becomes now.
 func mergeCard(stored, incoming model.Card, now time.Time) model.Card {
 	out := stored
 	out.Tier = higherTier(stored.Tier, incoming.Tier)
@@ -542,9 +545,10 @@ func mergeCard(stored, incoming model.Card, now time.Time) model.Card {
 	out.Signature = mergeSignature(stored.Signature, incoming.Signature)
 	out.Provenance.FixCommit = firstNonEmpty(incoming.Provenance.FixCommit, stored.Provenance.FixCommit)
 	out.Provenance.InducingCommit = firstNonEmpty(incoming.Provenance.InducingCommit, stored.Provenance.InducingCommit)
-	out.Provenance.WorkedCount = stored.Provenance.WorkedCount + 1
+	out.Provenance.WorkedCount = max(stored.Provenance.WorkedCount, incoming.Provenance.WorkedCount)
 	out.Provenance.LastVerifiedAt = now
 	out.Provenance.UpdatedAt = now
+	safety.EnforceCaps(&out)
 	return out
 }
 

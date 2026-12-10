@@ -123,10 +123,11 @@ Lookup executes tiers in order and exits early on authoritative hits:
 
 ### 5.1 Shared Daemon (`internal/daemon`)
 
-- Default socket: `$XDG_RUNTIME_DIR/webtile/track/daemon.sock` (fallback `<userCacheDir>/webtile/track/daemon.sock`, `0600`).
-- Default TCP: `127.0.0.1:4245` (auto-started daemons bind socket-only on Unix; non-loopback TCP requires `WEBTILE_TRACK_AUTH_TOKEN`).
-- DNS-rebinding `Host` allowlist validation, Bearer auth on TCP when configured, file-locked detached autostart, 30-minute idle shutdown, graceful drain.
-- HTTP endpoints: `GET /healthz`, `POST /v1/lookup`, `POST /v1/record`, `POST /v1/feedback`, `POST /v1/inspect`, `POST /v1/precheck`, `POST /v1/hook/event`, `POST /v1/mine`, `GET /v1/status`, and Streamable HTTP MCP on `/mcp`.
+- Default socket: `$XDG_RUNTIME_DIR/webtile/track/daemon.sock` (fallback `<userCacheDir>/webtile/track/daemon.sock`, `0600` in a `0700` dir).
+- Default listener: Unix socket only (`--listen off`) on Linux and macOS; loopback TCP (`127.0.0.1:4245`) on Windows.
+- Authentication & DNS-rebinding: `Host` and `Origin` allowlist validation; **all** TCP listeners (including loopback `127.0.0.1:4245`) require Bearer authentication on `/v1/*` and `/mcp` using an explicit `--auth-token`/`WEBTILE_TRACK_AUTH_TOKEN` or an auto-generated `0600` per-user token at `<userDataDir>/webtile/track/token`. Non-loopback TCP refuses to start without an explicit token. Unix socket connections are authenticated by `0600` OS socket permissions.
+- Lifecycle: file-locked detached autostart, 30-minute idle shutdown, graceful drain, and automatic reconnect + keepalive from stdio MCP proxies.
+- HTTP endpoints: `GET /healthz` (`service: "webtile-track"`), `POST /v1/lookup`, `POST /v1/record`, `POST /v1/feedback`, `POST /v1/inspect`, `POST /v1/precheck`, `POST /v1/hook/event`, `POST /v1/mine`, `POST /v1/export`, `POST /v1/import`, `GET|POST /v1/status`, `POST /v1/shutdown`, and Streamable HTTP MCP on `/mcp`.
 
 ### 5.2 Native MCP Server (`internal/mcpserver`)
 
@@ -135,9 +136,9 @@ Server identity: `webtile-track` (`Webtile Track`), using `github.com/modelconte
 | Tool | Purpose |
 | --- | --- |
 | `lookup` | Query by error output, diagnostics, symptom text, file, or symbol. Returns 3-state `status` (`found \| none \| unknown`) + 1–3 compact Pattern Cards. |
-| `record` | Save or supersede a verified Pattern Card (runs secret scrubbing, injection quarantine, file-anchor validation, cap enforcement, and `patch_id` dedup). |
-| `feedback` | Record `worked`, `stale`, or `did_not_apply` outcome for a card ID (updates Wilson confidence and freshness immediately). |
-| `inspect` | Inspect one card's full provenance/outcomes (`id`), list unrefined `draft` episodes (`mode: "drafts"`), or view store stats/quarantine (`mode: "stats"`). |
+| `record` | Save or supersede a verified Pattern Card (runs secret scrubbing, full-field injection quarantine, file-anchor validation, cap enforcement, and `patch_id` dedup). |
+| `feedback` | Record `worked`, `failed`, `stale`, or `did_not_apply` outcome for a card ID (updates smoothed Wilson confidence and freshness immediately). |
+| `inspect` | Inspect one card's full provenance/outcomes (`id`), list unrefined `draft` episodes (`mode: "drafts"`), view store statistics (`mode: "stats"`), or inspect quarantined entries (`mode: "quarantine"`, `advisory: true`). |
 | `precheck` | File-scoped advisory check returning active `dead_ends`, coupled `blast_radius`, and open scars for target file(s). |
 
 ### 5.3 Silent-Unless-Hit Harness Hooks (`webtile-track hook`)
@@ -174,4 +175,4 @@ Every release must pass:
 3. `make vet-cross` (`windows/amd64`, `darwin/arm64`, `linux/arm64`).
 4. `make check-install` (offline installer test suite under scratch `TMPDIR`).
 5. `make check-licenses` (permissive licenses only) and `govulncheck ./...`.
-6. `webtile-track eval` (metamorphic signature stability, real-history repeat-failure Recall@1/@3/MRR, unseen-failure silence rate, contentless FTS5 10k-card latency & RSS measurement, and `SIGKILL` crash-recovery integrity test).
+6. `webtile-track eval` (metamorphic signature stability, repeat-failure Recall@1/@3/MRR, unseen-failure silence rate, git-history field coverage, contentless FTS5 1k/10k-card latency & RSS measurement, and rebuild/reopen integrity) plus `go test ./internal/eval -run TestCrashKillLoop` (3× `SIGKILL` crash-recovery loop).

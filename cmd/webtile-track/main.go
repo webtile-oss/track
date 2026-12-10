@@ -1,15 +1,23 @@
-// Command webtile-track is the standalone CLI, local daemon, and MCP server for Webtile Track.
+// Command webtile-track is the standalone CLI, shared local daemon, and native MCP server for Webtile Track.
 package main
 
 import (
-	"fmt"
 	"os"
 
-	"github.com/webtile-oss/track/internal/brand"
-	"github.com/webtile-oss/track/internal/version"
+	"github.com/webtile-oss/track/cmd/webtile-track/cli"
+	"github.com/webtile-oss/track/internal/config"
+	"github.com/webtile-oss/track/internal/engine"
+	"github.com/webtile-oss/track/internal/model"
 )
 
 func main() {
-	fmt.Printf("%s %s\n", brand.BinaryName, version.Current().String())
-	os.Exit(0)
+	os.Exit(cli.Run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, defaultDeps()))
+}
+
+func defaultDeps() cli.Deps {
+	return cli.Deps{
+		NewLocalBackend: func(cfg config.Config) (model.Backend, error) {
+			return engine.NewService(cfg), nil
+		},
+	}
 }

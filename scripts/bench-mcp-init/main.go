@@ -223,13 +223,18 @@ func stopDaemonIfRunning(socket string) {
 	if err != nil {
 		return
 	}
-	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bench-mcp-init: find daemon pid %d: %v\n", pid, err)
+		return
+	}
+	if err := proc.Signal(syscall.SIGTERM); err != nil {
 		fmt.Fprintf(os.Stderr, "bench-mcp-init: SIGTERM daemon pid %d: %v\n", pid, err)
 	}
 	if waitGone(socket, stopTimeout) {
 		return
 	}
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+	if err := proc.Kill(); err != nil {
 		fmt.Fprintf(os.Stderr, "bench-mcp-init: SIGKILL daemon pid %d: %v\n", pid, err)
 	}
 	if !waitGone(socket, stopTimeout) {

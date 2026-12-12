@@ -152,7 +152,7 @@ func TestLoopbackTCPRequiresPerUserTokenForStateRoutes(t *testing.T) {
 	select {
 	case err := <-serveErr:
 		serveErr <- err
-	case <-time.After(3 * time.Second):
+	case <-time.After(shutdownWait):
 		t.Fatal("daemon did not stop after an authorized POST /v1/shutdown")
 	}
 }

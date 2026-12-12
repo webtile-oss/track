@@ -216,7 +216,7 @@ func TestClientDaemonRoundtripTCPAndMCP(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Serve after /v1/shutdown returned %v, want nil", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(shutdownWait):
 		t.Fatal("Serve did not exit after POST /v1/shutdown")
 	}
 	// Replace serveErr so cleanup does not block on a second receive.
@@ -268,7 +268,7 @@ func TestClientDaemonRoundtripUnixSocket(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Serve unix returned %v, want nil", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(shutdownWait):
 		t.Fatal("unix Serve did not exit after /v1/shutdown")
 	}
 	serveErr <- nil

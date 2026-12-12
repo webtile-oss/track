@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/webtile-oss/track/internal/model"
 )
@@ -141,6 +142,10 @@ func (f *fakeBackend) Close() error {
 }
 
 var _ model.Backend = (*fakeBackend)(nil)
+
+// shutdownWait bounds how long a test waits for Serve to return after a shutdown request. It exceeds the default
+// 15 s drain timeout, because a loaded CI runner under -race -count=5 can take longer than a few seconds to drain.
+const shutdownWait = defaultDrainTimeout + 5*time.Second
 
 // discardLogger returns a logger that drops every record.
 func discardLogger() *slog.Logger {

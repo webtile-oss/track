@@ -173,6 +173,8 @@ Measured in-house on `go1.27.4 linux/amd64` (20 CPUs, commit `25b3151`) via `WEB
 | SQLite DB size (1,000 / 10,000 cards) | `page_count * page_size` with `contentless_delete=1` FTS5 | `3.20 MiB` (1k); `29.9 MiB` (10k); process RSS `30.7 MiB` |
 | Integrity & `SIGKILL` crash recovery | 300-card rebuild + reopen (`eval`), plus 3 real `SIGKILL` kills during writes (`TestCrashKillLoop`) | `300/300` (`1.000`) post-rebuild; `120/120` committed cards intact after 3 kills |
 
+Cold `webtile-track mcp` stdio initialize latency (`sh scripts/bench-mcp-init.sh 15`): median `31.45 ms`, p90 `32.44 ms`, min `30.47 ms`, max `32.79 ms` over `n = 15` samples. The workload writes one JSON-RPC `initialize` request to `webtile-track mcp` stdin, and a sample ends when the first stdout line arrives. Each sample starts with no daemon running and with fresh `HOME` and `XDG_*` directories, so the time includes the detached daemon start. The p90 is the nearest-rank value. The stripped binary is built with `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w"` and is `16,634,016` bytes (`15.86 MiB`). Machine: Intel Core i5-13500 (13th Gen, 20 logical CPUs), Nobara Linux 44, kernel `7.3.6`, `go1.27.4 linux/amd64`, commit `a512db3`.
+
 Microsecond latencies vary across runs with CPU frequency scaling and filesystem cache state. Reproduce these measurements on your machine with:
 
 ```sh

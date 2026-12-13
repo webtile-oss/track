@@ -4,8 +4,6 @@ Webtile Track is a local-first codebase bug-pattern memory and native MCP server
 
 Multiple agent sessions, hooks, and subagents share one warm daemon on your machine so debugging knowledge persists across sessions and git worktrees without writing files into your repository. The core capture, fingerprinting, mining, freshness, and tiered retrieval pipeline runs deterministically with zero LLM inference or API keys; calling agents optionally enrich cards through `record` after confirming a fix.
 
-Pre-release: version 0.1.0 is not published yet. Until it is, build from source with Go (below).
-
 ## Install
 
 All Webtile products share one unified installer.
@@ -48,7 +46,7 @@ irm https://raw.githubusercontent.com/webtile-oss/track/main/scripts/install.ps1
 
 Every installer verifies the release archive against `checksums.txt`, installs into your user folder (`~/.local/bin`, or `%LOCALAPPDATA%\Programs\webtile`), updates `PATH` once when needed, and runs `webtile-track setup`. Opt-in daily release checks stay **off** by default unless you pass `--update-check=on`. See [`docs/UNIFIED_INSTALL.md`](docs/UNIFIED_INSTALL.md) for the full installer specification.
 
-Until 0.1.0 ships, build from source:
+Or build from source:
 
 ```sh
 go install github.com/webtile-oss/track/cmd/webtile-track@latest

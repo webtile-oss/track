@@ -1,0 +1,11 @@
+{
+  "name": "webtile-track",
+  "version": "0.1.0",
+  "description": "Single-binary codebase bug-pattern memory and native MCP server.",
+  "mcpServers": {
+    "webtile-track": {
+      "command": "webtile-track",
+      "args": ["mcp"]
+    }
+  }
+}

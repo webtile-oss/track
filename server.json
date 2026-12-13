@@ -1,0 +1,20 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.webtile-oss/track",
+  "title": "Webtile Track",
+  "description": "Single-binary codebase bug-pattern memory and native MCP server.",
+  "version": "0.1.0",
+  "websiteUrl": "https://webtile.sh/track/",
+  "repository": {
+    "url": "https://github.com/webtile-oss/track",
+    "source": "github",
+    "id": "1492212636"
+  },
+  "icons": [
+    {
+      "src": "https://webtile.sh/favicon.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": ["any"]
+    }
+  ]
+}

@@ -37,9 +37,6 @@ linters:
     nolintlint:
       require-explanation: true
       require-specific: true
-  exclusions:
-    paths:
-      - research/bench
 
 issues:
   max-issues-per-linter: 0

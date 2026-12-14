@@ -9,17 +9,7 @@ Each repository also keeps its own standalone installer (`scripts/install.sh` an
 
 ---
 
-## 1. Launch Prerequisites
-
-Before advertising `https://webtile.sh/install` commands publicly for `track`:
-
-1. Publish one canonical product catalog (`catalog.json`) and unified installer scripts (`webtile-install.sh`, `webtile-install.ps1`) with SHA-256 checksums.
-2. Serve the unified scripts directly from `https://webtile.sh/install` and `https://webtile.sh/install.ps1` with `track` included alongside `scrape`, `focus`, and `search`.
-3. Publish `webtile-oss/track` `v0.1.0` release archives (`webtile-track_<ver>_<os>_<arch>.tar.gz` / `.zip`) and `checksums.txt`, plus Homebrew tap (`webtile-oss/tap/webtile-track`) and Scoop bucket (`webtile-oss/webtile-track`) entries.
-
----
-
-## 2. Human Interactive Flow
+## 1. Human Interactive Flow
 
 When run in a terminal without `--products` (`-Products`):
 
@@ -27,11 +17,11 @@ When run in a terminal without `--products` (`-Products`):
 2. The user selects one or more products by number, product ID (`track`, `focus,track`), or `all`.
 3. Each selected release archive is downloaded over HTTPS and verified against its unique SHA-256 entry in `checksums.txt` before extraction.
 4. `PATH` is updated at most once after all selected binaries are installed into `INSTALL_DIR` (`~/.local/bin` on POSIX, `%LOCALAPPDATA%\Programs\webtile` on Windows).
-5. Across multiple installed products, the installer runs `<binary> setup --dry-run` for each binary to show one combined plan, asks **once** to apply setup, asks **once** about wiring silent agent hooks if any selected product supports `--hooks` (`[y/N]`), asks **once** about the opt-in daily release check (`[y/N]`, default off per D6), and then runs `<binary> setup --yes --update-check=<on|off>` (plus `--hooks=<on|off>` only for products whose `setup --help` advertises `--hooks`).
+5. Across multiple installed products, the installer runs `<binary> setup --dry-run` for each binary to show one combined plan, asks **once** to apply setup, asks **once** about wiring silent agent hooks if any selected product supports `--hooks` (`[y/N]`), asks **once** about the opt-in daily release check (`[y/N]`, off by default), and then runs `<binary> setup --yes --update-check=<on|off>` (plus `--hooks=<on|off>` only for products whose `setup --help` advertises `--hooks`).
 
 ---
 
-## 3. Agent and CI Non-Interactive Flow
+## 2. Agent and CI Non-Interactive Flow
 
 When `--products` is omitted without a controlling terminal, the installer prints the product catalog and non-interactive examples, changes nothing, and exits `0`.
 
@@ -39,7 +29,7 @@ When `--products` is omitted without a controlling terminal, the installer print
 # List products
 curl -fsSL https://webtile.sh/install | sh -s -- --list
 
-# Install one or more products non-interactively (D6: update-check stays off unless --update-check=on)
+# Install one or more products non-interactively (update-check stays off unless --update-check=on)
 curl -fsSL https://webtile.sh/install | sh -s -- --products track --yes
 curl -fsSL https://webtile.sh/install | sh -s -- --products focus,track --yes --harness claude,codex
 curl -fsSL https://webtile.sh/install | sh -s -- --all --yes --add-to-path
@@ -62,7 +52,7 @@ curl -fsSL https://webtile.sh/install | sh -s -- --uninstall track --yes
 | `--dir <path>` | Overrides `INSTALL_DIR`. |
 | `--no-setup` | Installs binaries only; skips `<binary> setup`. |
 | `--dry-run` | Previews install, uninstall, or setup without modifying files or downloading archives. |
-| `--yes` | Applies changes without prompting. Does **not** silently enable daily update checks (D6). |
+| `--yes` | Applies changes without prompting. Does **not** silently enable daily update checks. |
 | `--hooks <on\|off>` | Selectively forwards `--hooks=<on\|off>` only to products whose `setup --help` advertises `-hooks`/`--hooks` (such as `webtile-track`), skipping products without hook support cleanly. |
 | `--update-check <on\|off>` | Explicitly enables or disables opt-in daily release checks. |
 | `--add-to-path` / `--no-modify-path` | Controls login shell profile `PATH` updates. |
@@ -70,7 +60,7 @@ curl -fsSL https://webtile.sh/install | sh -s -- --uninstall track --yes
 
 ---
 
-## 4. Product Catalog Schema
+## 3. Product Catalog Schema
 
 The unified installers match [`catalog.json`](../catalog.json) and `brand.Catalog()` in `internal/brand/brand.go`:
 
@@ -81,7 +71,7 @@ The unified installers match [`catalog.json`](../catalog.json) and `brand.Catalo
 
 ---
 
-## 5. Security and Offline Testing
+## 4. Security and Offline Testing
 
 - **HTTPS-only downloads:** Enforced with `curl --proto '=https' --proto-redir '=https'` unless `BASE_URL` or `BASE_URL_<ID>` is set for offline tests or mirrors.
 - **Unique SHA-256 verification:** Every archive must match exactly one line in `checksums.txt` before extraction.
@@ -89,5 +79,5 @@ The unified installers match [`catalog.json`](../catalog.json) and `brand.Catalo
 - **Offline test suite:** Run with a scratch `TMPDIR` (never `/tmp` or real `$HOME`):
 
 ```sh
-TMPDIR=~/.local/state/pi/tmp/webtile-track sh scripts/install_test.sh
+TMPDIR=/path/to/scratch sh scripts/install_test.sh
 ```

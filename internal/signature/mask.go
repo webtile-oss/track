@@ -5,6 +5,8 @@ package signature
 
 import (
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -35,12 +37,57 @@ var (
 // masker replaces checkout roots, temp directories, addresses, timestamps, goroutine IDs, and
 // line numbers with stable placeholders.
 type masker struct {
-	// root is the checkout root with forward slashes and no trailing slash; empty disables root masking.
-	root string
+	// roots are the spellings of the checkout root with forward slashes and no trailing slash; empty disables root
+	// masking. The first is the canonical root; the rest are paths that tools print for the same directory.
+	roots []string
+	// fold compares paths under a root without regard to letter case, as the default macOS volumes do.
+	fold bool
 }
 
+// privateLinks are the top-level directories of macOS that are links into /private, so that /var/folders/x and
+// /private/var/folders/x are one directory.
+var privateLinks = []string{"var", "tmp", "etc"}
+
 func newMasker(repoRoot string) masker {
-	return masker{root: strings.TrimRight(strings.ReplaceAll(repoRoot, `\`, "/"), "/")}
+	return newMaskerFor(repoRoot, runtime.GOOS)
+}
+
+// newMaskerFor returns the masker of a checkout root on the operating system goos. On macOS the canonical root of a
+// checkout under $TMPDIR starts with /private, which tools usually do not print, so the root without /private is
+// registered as well, and paths are matched without regard to case. Other systems match the root as written.
+func newMaskerFor(repoRoot, goos string) masker {
+	root := strings.TrimRight(strings.ReplaceAll(repoRoot, `\`, "/"), "/")
+	if root == "" {
+		return masker{}
+	}
+	m := masker{roots: []string{root}}
+	if goos != "darwin" {
+		return m
+	}
+	m.fold = true
+	if rest, ok := strings.CutPrefix(root, "/private/"); ok {
+		if first, _, _ := strings.Cut(rest, "/"); slices.Contains(privateLinks, first) {
+			m.roots = append(m.roots, "/"+rest)
+		}
+	}
+	return m
+}
+
+// under returns the part of the slash-separated path base below one of the roots, and whether base lies at or below
+// a root at all. The part is empty for the root itself.
+func (m masker) under(base string) (string, bool) {
+	for _, root := range m.roots {
+		if len(base) < len(root) {
+			continue
+		}
+		head := base[:len(root)]
+		same := head == root || (m.fold && strings.EqualFold(head, root))
+		if !same || (len(base) > len(root) && base[len(root)] != '/') {
+			continue
+		}
+		return strings.TrimPrefix(base[len(root):], "/"), true
+	}
+	return "", false
 }
 
 // line returns s with every volatile token replaced by its placeholder.
@@ -87,9 +134,9 @@ func (m masker) pathToken(tok string) (masked, rel string) {
 		base, suffix = base[:len(base)-len(loc)], loc
 	}
 	suffix = reDigits.ReplaceAllString(suffix, "<n>")
+	rel, inRepo := m.under(base)
 	switch {
-	case m.root != "" && (base == m.root || strings.HasPrefix(base, m.root+"/")):
-		rel = strings.TrimPrefix(strings.TrimPrefix(base, m.root), "/")
+	case inRepo:
 		if rel == "" {
 			return "<repo>" + suffix, ""
 		}

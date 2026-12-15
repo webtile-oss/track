@@ -250,8 +250,10 @@ func repoPaths(root string, files []string) []string {
 }
 
 // repoRelative returns file as a clean slash-separated path relative to root. Absolute paths are resolved
-// through symbolic links when they exist and then made relative to root. It reports false for empty paths,
-// paths that contain NUL, and paths that leave root.
+// through symbolic links when they exist and then made relative to root. Either kind is spelled as the file
+// system stores it, so on a case-insensitive volume "Main.go" and "main.go" name one file, and a path printed under
+// another spelling of the repository directory still lies inside root. It reports false for empty paths, paths that
+// contain NUL, and paths that leave root.
 func repoRelative(root, file string) (string, bool) {
 	file = strings.TrimSpace(file)
 	if file == "" || strings.ContainsRune(file, 0) {
@@ -261,12 +263,14 @@ func repoRelative(root, file string) (string, bool) {
 		if resolved, err := filepath.EvalSymlinks(file); err == nil {
 			file = resolved
 		}
-		rel, err := filepath.Rel(root, file)
-		if err != nil {
-			return "", false
-		}
-		file = rel
+	} else {
+		file = filepath.Join(root, file)
 	}
+	rel, err := filepath.Rel(root, repoid.CanonicalDiskPath(file))
+	if err != nil {
+		return "", false
+	}
+	file = rel
 	clean := path.Clean(filepath.ToSlash(file))
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || path.IsAbs(clean) {
 		return "", false

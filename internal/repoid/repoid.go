@@ -104,6 +104,7 @@ func canonicalWorkspace(workspace string) (string, error) {
 	if err != nil {
 		return "", terr.Wrap(terr.CodeInvalidRequest, fmt.Sprintf("resolve workspace path %q", workspace), err)
 	}
+	resolved = CanonicalDiskPath(resolved)
 	info, err := os.Stat(resolved)
 	if err != nil {
 		return "", terr.Wrap(terr.CodeInvalidRequest, fmt.Sprintf("stat workspace %q", resolved), err)
@@ -159,8 +160,10 @@ func locateGit(ctx context.Context, dir string) (gitLocation, bool, error) {
 	return gitLocation{root: root, gitDir: gitDir, commonDir: commonDir}, true, nil
 }
 
-// canonicalPath returns p with symlinks evaluated. Git prints some paths relative to the directory
-// it ran in, so a relative p is joined onto base first.
+// canonicalPath returns p with symlinks evaluated and spelled as the file system stores it. Git prints some paths
+// relative to the directory it ran in, so a relative p is joined onto base first, which is that directory in its
+// canonical spelling. Otherwise the same repository reached through another spelling of its path would get another
+// identity.
 func canonicalPath(p, base string) (string, error) {
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(base, p)
@@ -169,7 +172,7 @@ func canonicalPath(p, base string) (string, error) {
 	if err != nil {
 		return "", terr.Wrap(terr.CodeInternal, fmt.Sprintf("canonicalize git path %q", p), err)
 	}
-	return resolved, nil
+	return CanonicalDiskPath(resolved), nil
 }
 
 // idFor returns the repository ID for a canonical path: the first 16 hex characters of its SHA-256

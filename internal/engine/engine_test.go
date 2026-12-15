@@ -1424,3 +1424,27 @@ func TestLookupOnlyResultInjectsOnlyAnExactRecordedFailureAndChangesNothing(t *t
 		t.Fatalf("drafts = %d, want 0", len(drafts))
 	}
 }
+
+func TestRepoRelativeCleansRelativeAndAbsolutePathsInsideTheRoot(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "pkg/a.go", "package pkg\n")
+	for _, tc := range []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"pkg/a.go", "pkg/a.go", true},
+		{"./pkg/../pkg/a.go", "pkg/a.go", true},
+		{filepath.Join(root, "pkg", "a.go"), "pkg/a.go", true},
+		{"pkg/not-yet.go", "pkg/not-yet.go", true},
+		{"../outside.go", "", false},
+		{"pkg/../../outside.go", "", false},
+		{".", "", false},
+		{"", "", false},
+	} {
+		got, ok := repoRelative(root, tc.in)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("repoRelative(%q) = %q, %v; want %q, %v", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}

@@ -131,3 +131,32 @@ func TestMaskingPlaceholders(t *testing.T) {
 		}
 	}
 }
+
+// TestMaskerOnMacOSMatchesTheRootUnderEverySpellingTheKernelAllows checks the macOS aliases of a checkout root: the
+// /private prefix of /var, /tmp, and /etc is optional, and letter case does not tell two paths apart.
+func TestMaskerOnMacOSMatchesTheRootUnderEverySpellingTheKernelAllows(t *testing.T) {
+	t.Parallel()
+	const tmpRoot = "/private/var/folders/ab/xyz/T/mv-p1-02"
+	const homeRoot = "/Users/me/myRepo"
+	cases := []struct {
+		name, goos, root, in, want, wantRel string
+	}{
+		{"var alias of a private root", "darwin", tmpRoot, "/var/folders/ab/xyz/T/mv-p1-02/pkg/calc/calc.go:4:9", "<repo>/pkg/calc/calc.go:<n>:<n>", "pkg/calc/calc.go"},
+		{"canonical spelling still matches", "darwin", tmpRoot, tmpRoot + "/pkg/calc/calc.go:4:9", "<repo>/pkg/calc/calc.go:<n>:<n>", "pkg/calc/calc.go"},
+		{"tmp alias", "darwin", "/private/tmp/repo", "/tmp/repo/a.go:1", "<repo>/a.go:<n>", "a.go"},
+		{"another case of the root", "darwin", homeRoot, "/Users/me/MYREPO/main.go:3", "<repo>/main.go:<n>", "main.go"},
+		{"case of the parent directories", "darwin", homeRoot, "/users/ME/myrepo/main.go:3", "<repo>/main.go:<n>", "main.go"},
+		{"the root itself", "darwin", homeRoot, "/Users/me/MYREPO", "<repo>", ""},
+		{"a sibling whose name starts with the root", "darwin", homeRoot, "/Users/me/myRepoX/main.go:3", "<abs>/myRepoX/main.go:<n>", "myRepoX/main.go"},
+		{"a private path that is not a link", "darwin", "/private/other/repo", "/other/repo/a.go:1", "<abs>/repo/a.go:<n>", "repo/a.go"},
+		{"linux keeps the var path outside the root", "linux", tmpRoot, "/var/folders/ab/xyz/T/mv-p1-02/pkg/calc/calc.go:4:9", "<tmp>/calc.go:<n>:<n>", "calc.go"},
+		{"linux compares case", "linux", homeRoot, "/Users/me/MYREPO/main.go:3", "<abs>/MYREPO/main.go:<n>", "MYREPO/main.go"},
+	}
+	for _, tc := range cases {
+		m := newMaskerFor(tc.root, tc.goos)
+		got, rel := m.pathToken(tc.in)
+		if got != tc.want || rel != tc.wantRel {
+			t.Errorf("%s: pathToken(%q) = %q, %q; want %q, %q", tc.name, tc.in, got, rel, tc.want, tc.wantRel)
+		}
+	}
+}

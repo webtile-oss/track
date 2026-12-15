@@ -87,7 +87,10 @@ type additionalContextEnvelope struct {
 // hookPayload is the normalized form of one harness hook event. The extractor accepts the field names of Claude
 // Code, Codex, Pi, and opencode, so one parser serves every --harness value.
 type hookPayload struct {
-	phase          string
+	phase string
+	// event is the canonical hook event the payload names: PreToolUse, PostToolUse, or PostToolUseFailure. It is
+	// empty when the payload names none or names another event.
+	event          string
 	sessionID      string
 	workspace      string
 	toolName       string
@@ -133,7 +136,7 @@ func runHook(ctx context.Context, args []string, e runEnv) int {
 		}
 		return exitOK
 	}
-	payload, decoded, ok := decodeHookPayload(raw)
+	payload, decoded, ok := decodeHookPayload(raw, harnessName)
 	effectivePhase := phaseName
 	if effectivePhase == "" {
 		effectivePhase = payload.phase
@@ -219,7 +222,7 @@ func runHook(ctx context.Context, args []string, e runEnv) int {
 		}
 		return exitOK
 	}
-	_ = writeHookResponse(e.stdout, e.getenv, harnessName, payload.phase, payload.sessionID, resp)
+	_ = writeHookResponse(e.stdout, e.getenv, harnessName, payload.phase, payload.event, payload.sessionID, resp)
 	return exitOK
 }
 
@@ -245,7 +248,7 @@ func readHookInput(r io.Reader) ([]byte, error) {
 
 // decodeHookPayload decodes raw as one JSON object, distinguishing a valid JSON object (decoded=true) from
 // whether it has tool/file signal (hasSignal=true). PreInvocation payloads are valid objects without tool signal.
-func decodeHookPayload(raw []byte) (hookPayload, bool, bool) {
+func decodeHookPayload(raw []byte, harness string) (hookPayload, bool, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return hookPayload{}, false, false
@@ -254,7 +257,7 @@ func decodeHookPayload(raw []byte) (hookPayload, bool, bool) {
 	if !ok {
 		return hookPayload{}, false, false
 	}
-	p := extractHookPayload(root)
+	p := extractHookPayload(root, harness)
 	return p, true, p.hasSignal()
 }
 
@@ -279,8 +282,10 @@ func (p hookPayload) request(workspace string) model.HookEventRequest {
 }
 
 // extractHookPayload maps one harness hook object onto hookPayload. An explicit exit status in the tool response wins
-// over one at the top level. A Pi tool result that reports isError with no status is recorded as exit 1.
-func extractHookPayload(root map[string]any) hookPayload {
+// over one at the top level. A Pi tool result that reports isError with no status is recorded as exit 1. For Claude
+// Code, whose Bash results carry no exit status, a PostToolUseFailure event is a failing command and an
+// uninterrupted PostToolUse Bash result is a passing one.
+func extractHookPayload(root map[string]any, harness string) hookPayload {
 	inputs := inputObjects(root, "tool_input", "toolInput", "input", "args", "arguments")
 	toolName := firstString(root, "tool_name", "toolName", "tool")
 	if tc, ok := root["toolCall"].(map[string]any); ok {
@@ -303,6 +308,7 @@ func extractHookPayload(root map[string]any) hookPayload {
 	}
 	p := hookPayload{
 		phase:          hookPhaseOf(root),
+		event:          hookEventOf(root),
 		sessionID:      firstString(root, "session_id", "sessionId", "sessionID", "conversationId", "conversation_id"),
 		workspace:      workspace,
 		toolName:       toolName,
@@ -313,23 +319,95 @@ func extractHookPayload(root map[string]any) hookPayload {
 	if idx, ok := intValue(firstValue(root, "stepIdx", "step_index", "stepIndex")); ok && idx > 0 {
 		p.stepIdx = idx
 	}
-	if code, ok := exitCodeOf(response); ok {
-		p.exitCode, p.hasExit = code, true
-	} else if code, ok := exitCodeOf(root); ok {
-		p.exitCode, p.hasExit = code, true
-	} else if errMsg := firstString(root, "error"); errMsg != "" {
-		p.exitCode, p.hasExit = parseExitStatusString(errMsg), true
-		if p.output == "" {
-			p.output = errMsg
+	switch {
+	case harness == "claude" && p.event == hookEventPostToolUseFailure:
+		p.applyClaudeToolFailure(root)
+	case harness == "claude" && p.event == hookEventPostToolUse && strings.EqualFold(toolName, "Bash") && claudeBashPassed(root, response):
+		p.exitCode, p.hasExit = 0, true
+	default:
+		if code, ok := exitCodeOf(response); ok {
+			p.exitCode, p.hasExit = code, true
+		} else if code, ok := exitCodeOf(root); ok {
+			p.exitCode, p.hasExit = code, true
+		} else if errMsg := firstString(root, "error"); errMsg != "" {
+			p.exitCode, p.hasExit = parseExitStatusString(errMsg), true
+			if p.output == "" {
+				p.output = errMsg
+			}
+		} else if toolFailed(root) || toolFailed(response) {
+			p.exitCode, p.hasExit = 1, true
 		}
-	} else if toolFailed(root) || toolFailed(response) {
-		p.exitCode, p.hasExit = 1, true
 	}
 	p.files = filesOf(root, inputs, p.command)
 	return p
 }
 
-var exitStatusPattern = regexp.MustCompile(`exit status (\d+)`)
+// Hook event names that webtile-track tells apart.
+const (
+	hookEventPreToolUse         = "PreToolUse"
+	hookEventPostToolUse        = "PostToolUse"
+	hookEventPostToolUseFailure = "PostToolUseFailure"
+)
+
+// hookEventOf returns the canonical event name that the payload names, or "" when it names none of the tool events.
+func hookEventOf(root map[string]any) string {
+	for _, key := range []string{"hook_event_name", "hookEventName"} {
+		s, ok := root[key].(string)
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "pretooluse", "pre_tool_use":
+			return hookEventPreToolUse
+		case "posttooluse", "post_tool_use":
+			return hookEventPostToolUse
+		case "posttoolusefailure", "post_tool_use_failure":
+			return hookEventPostToolUseFailure
+		}
+	}
+	return ""
+}
+
+// claudeExitCodePattern matches the "Exit code N" first line that Claude Code puts at the start of a failed Bash
+// call's error text.
+var claudeExitCodePattern = regexp.MustCompile(`^\s*Exit code (-?\d+)\s*(?:\n|$)`)
+
+// applyClaudeToolFailure reads a PostToolUseFailure payload. Only a failed Bash call is a command failure: its error
+// text starts with "Exit code N", and the rest is the command output. A user interrupt is not a failure of the
+// command, and a failed tool other than Bash says nothing about a command, so both leave the payload without an exit
+// status.
+func (p *hookPayload) applyClaudeToolFailure(root map[string]any) {
+	p.output = ""
+	if !strings.EqualFold(p.toolName, "Bash") || root["is_interrupt"] == true {
+		return
+	}
+	text := strings.TrimSpace(firstString(root, "error"))
+	code := 1
+	if m := claudeExitCodePattern.FindStringSubmatch(text); m != nil {
+		if n, err := strconv.Atoi(m[1]); err == nil && n != 0 {
+			code = n
+		}
+		text = strings.TrimSpace(text[len(m[0]):])
+	}
+	p.exitCode, p.hasExit, p.output = code, true, text
+}
+
+// claudeBashPassed reports whether a Claude Code PostToolUse Bash result is a command that ran to the end and
+// succeeded. Claude fires PostToolUse only for a tool call that did not fail, and the result carries no exit status,
+// so a result object that was not interrupted and holds no error and no exit status of its own is a pass. A result
+// that is not an object (a plain string or an absent one) says too little to call a pass.
+func claudeBashPassed(root map[string]any, response any) bool {
+	obj, ok := response.(map[string]any)
+	if !ok {
+		return false
+	}
+	if _, explicit := exitCodeOf(obj); explicit {
+		return false
+	}
+	return obj["interrupted"] != true && !toolFailed(obj) && !toolFailed(root) && firstString(root, "error") == ""
+}
+
+var exitStatusPattern = regexp.MustCompile(`(?i)exit (?:status|code) (\d+)`)
 
 func parseExitStatusString(errMsg string) int {
 	if m := exitStatusPattern.FindStringSubmatch(errMsg); m != nil {
@@ -357,7 +435,7 @@ func normalizeHookPhase(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "pre", "pretooluse", "pre_tool_use", "before", "tool.execute.before", "tool_call":
 		return "pre"
-	case "post", "posttooluse", "post_tool_use", "after", "tool.execute.after", "tool_result":
+	case "post", "posttooluse", "post_tool_use", "posttoolusefailure", "post_tool_use_failure", "after", "tool.execute.after", "tool_result":
 		return "post"
 	case "pre-invoke", "preinvoke", "preinvocation", "pre_invocation":
 		return "pre-invoke"
@@ -621,7 +699,7 @@ func writeAgyEmptyFallback(w io.Writer, phase string) {
 // writeHookResponse writes the additionalContext for resp in the output format of harness. Silent actions and empty
 // responses write nothing, so a miss produces zero bytes (except Antigravity, whose hook contract expects a JSON
 // object on stdout and delivers advisory cards on the next PreInvocation via injectSteps).
-func writeHookResponse(w io.Writer, getenv func(string) string, harness, phase, sessionID string, resp *model.HookEventResponse) error {
+func writeHookResponse(w io.Writer, getenv func(string) string, harness, phase, event, sessionID string, resp *model.HookEventResponse) error {
 	text := hookContext(resp)
 	if harness == "agy" {
 		if text != "" && sessionID != "" {
@@ -646,7 +724,7 @@ func writeHookResponse(w io.Writer, getenv func(string) string, harness, phase, 
 		return writeCompactJSON(w, additionalContextEnvelope{AdditionalContext: text})
 	default:
 		return writeCompactJSON(w, hookOutputEnvelope{HookSpecificOutput: hookSpecificOutput{
-			HookEventName:     hookEventName(phase),
+			HookEventName:     outputEventName(event, phase),
 			AdditionalContext: text,
 		}})
 	}
@@ -839,9 +917,18 @@ func drainAgyPending(getenv func(string) string, conversationID string) string {
 // hookEventName returns the harness event name that matches phase.
 func hookEventName(phase string) string {
 	if phase == "pre" {
-		return "PreToolUse"
+		return hookEventPreToolUse
 	}
-	return "PostToolUse"
+	return hookEventPostToolUse
+}
+
+// outputEventName returns the event name that hookSpecificOutput must carry: the event the harness sent, so that
+// Claude Code accepts the context for the event that fired, or the name that matches phase when the payload named none.
+func outputEventName(event, phase string) string {
+	if event != "" && normalizeHookPhase(event) == phase {
+		return event
+	}
+	return hookEventName(phase)
 }
 
 // hookContext returns the text to inject for resp, capped at hookMaxLines. It returns "" for silent or unknown actions.

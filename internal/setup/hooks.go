@@ -13,7 +13,7 @@ import (
 	"github.com/webtile-oss/track/internal/brand"
 )
 
-// hooksOn is the Options.Hooks value that wires the silent PreToolUse and PostToolUse hooks.
+// hooksOn is the Options.Hooks value that wires the silent PreToolUse, PostToolUse, and PostToolUseFailure hooks.
 const hooksOn = "on"
 
 // jsonHookHarness describes a harness whose hooks live in a JSON settings file that uses the Claude Code
@@ -33,6 +33,9 @@ type jsonHookHarness struct {
 	// preMatcher and postMatcher filter tool names for the PreToolUse and PostToolUse events.
 	preMatcher  string
 	postMatcher string
+	// failureMatcher filters tool names for PostToolUseFailure, the event that Claude Code fires instead of
+	// PostToolUse when a tool call fails, and adds a handler for it when non-empty.
+	failureMatcher string
 	// preInvokeTimeout adds a flat PreInvocation handler with this timeout when > 0 (Antigravity hooks.json).
 	preInvokeTimeout int
 	// timeout optionally sets handler timeout seconds (used by Antigravity hooks.json).
@@ -51,6 +54,8 @@ var jsonHookHarnesses = []jsonHookHarness{
 		file:        "settings.json",
 		preMatcher:  "Edit|Write|MultiEdit",
 		postMatcher: "Bash|Edit|Write|MultiEdit",
+		// A Bash command that exits non-zero fires PostToolUseFailure and never PostToolUse.
+		failureMatcher: "Bash",
 	},
 	{
 		name:             "agy",
@@ -221,7 +226,8 @@ func (h jsonHookHarness) applyOwned(doc map[string]any, desired []hookEntry) (ma
 	return withOwnedHooks(doc, desired)
 }
 
-// entries returns the PreToolUse, PostToolUse, and optional PreInvocation handlers that run command for this harness.
+// entries returns the PreToolUse, PostToolUse, and optional PostToolUseFailure and PreInvocation handlers that run
+// command for this harness.
 func (h jsonHookHarness) entries(command string) ([]hookEntry, error) {
 	pre, err := hookCommand(command, h.name, "pre")
 	if err != nil {
@@ -234,6 +240,9 @@ func (h jsonHookHarness) entries(command string) ([]hookEntry, error) {
 	out := []hookEntry{
 		{event: "PreToolUse", matcher: h.preMatcher, command: pre, timeout: h.timeout},
 		{event: "PostToolUse", matcher: h.postMatcher, command: post, timeout: h.timeout},
+	}
+	if h.failureMatcher != "" {
+		out = append(out, hookEntry{event: "PostToolUseFailure", matcher: h.failureMatcher, command: post, timeout: h.timeout})
 	}
 	if h.preInvokeTimeout > 0 {
 		preInvoke, err := hookCommand(command, h.name, "pre-invoke")

@@ -96,6 +96,12 @@ func Extract(in Input) Extracted {
 
 	sig := signatureLines(focus)
 	app, all := cur.identities(sig)
+	fpApp, fpAll := fingerprint("app", cur.category, app), fingerprint("all", cur.category, all)
+	if cur.identityless(sig) {
+		// The only thing known about this failure is that a command exited non-zero, which every unrelated failure
+		// shares. An empty fingerprint is never matched or deduplicated against.
+		fpApp, fpAll = "", ""
+	}
 	files, symbols, raise := cur.anchors()
 	pattern := errorPattern(cur, sig)
 	if raise == "" && in.RepoRoot != "" && pattern != "" {
@@ -108,8 +114,8 @@ func Extract(in Input) Extracted {
 
 	return Extracted{
 		AlgoVersion:     model.SignatureAlgoVersion,
-		FPApp:           fingerprint("app", cur.category, app),
-		FPAll:           fingerprint("all", cur.category, all),
+		FPApp:           fpApp,
+		FPAll:           fpAll,
 		DiagCode:        cur.diagCode(),
 		ErrorPattern:    pattern,
 		Category:        cur.category,
@@ -122,20 +128,39 @@ func Extract(in Input) Extracted {
 
 // signatureLines keeps the masked lines that describe the failure. When no line matches the
 // signature vocabulary, every focus line is kept so the fingerprint still reflects the output.
+// A bare exit status trailer such as "exit status 1" never leads: it is kept only after the lines
+// that name the error, so that the first signature line is always the substantive one. It stands
+// alone only when the output holds nothing else.
 func signatureLines(focus []string) []string {
-	var sig []string
+	var sig, trailers []string
 	for _, line := range focus {
 		if strings.Contains(line, "+0x<hex>") {
 			continue
 		}
-		if reSignatureLine.MatchString(line) {
+		if !reSignatureLine.MatchString(line) {
+			continue
+		}
+		if isGenericExitLine(line) {
+			trailers = append(trailers, line)
+			continue
+		}
+		sig = append(sig, line)
+	}
+	if len(sig) == 0 {
+		for _, line := range focus {
+			if isGenericExitLine(line) {
+				trailers = append(trailers, line)
+				continue
+			}
 			sig = append(sig, line)
 		}
 	}
-	if len(sig) == 0 {
-		sig = focus
-	}
-	return dedupe(sig)
+	return dedupe(append(sig, trailers...))
+}
+
+// isGenericExitLine reports whether line is only a process exit status.
+func isGenericExitLine(line string) bool {
+	return reGenericExitLine.MatchString(strings.TrimSpace(line))
 }
 
 // errorPattern prefers a panic or fatal header, then a structured diagnostic line, then the first signature line.

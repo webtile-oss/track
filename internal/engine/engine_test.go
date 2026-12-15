@@ -1258,3 +1258,40 @@ func TestStorePoolReleasesEvictedLeaseWithoutASecondOpen(t *testing.T) {
 		t.Fatalf("pool close: %v", err)
 	}
 }
+
+func TestLookupGenericExitStatusTrailerDoesNotMatchUnrelatedFailure(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, ws, "ops/vault/run.sh", "#!/bin/sh\n")
+	svc := newTestService(t)
+	recordCard(t, svc, model.RecordRequest{
+		Workspace:   ws,
+		Title:       "vault deploy fails on unbound VAULT_ENDPOINT",
+		ErrorOutput: "ops/vault/run.sh: line 14: VAULT_ENDPOINT: unbound variable\nexit status 1\n",
+		Files:       []string{"ops/vault/run.sh"},
+	})
+
+	unrelated := lookupStatus(t, svc, model.LookupRequest{Workspace: ws, ErrorOutput: "yaml: line 38: mapping values are not allowed in this context\nexit status 1\n"})
+	if unrelated.Status != model.StatusNone || len(unrelated.Cards) != 0 {
+		t.Fatalf("unrelated failure with the same exit status trailer = %+v, want none", unrelated)
+	}
+
+	repeat := lookupStatus(t, svc, model.LookupRequest{Workspace: ws, ErrorOutput: "ops/vault/run.sh: line 41: VAULT_ENDPOINT: unbound variable\nexit status 1\n"})
+	if repeat.Status != model.StatusFound || len(repeat.Cards) == 0 || repeat.Cards[0].Match.Basis != "exact_fp_app" {
+		t.Fatalf("repeat of the recorded failure = %+v, want an exact_fp_app hit", repeat)
+	}
+}
+
+func TestRecordKeepsShellCardsWithSharedExitStatusTrailerApart(t *testing.T) {
+	ws := t.TempDir()
+	svc := newTestService(t)
+	first := recordCard(t, svc, model.RecordRequest{Workspace: ws, Title: "vault unbound", ErrorOutput: "run.sh: line 14: VAULT_ENDPOINT: unbound variable\nexit status 1\n"})
+	second := recordCard(t, svc, model.RecordRequest{Workspace: ws, Title: "yaml mapping", ErrorOutput: "yaml: line 38: mapping values are not allowed in this context\nexit status 1\n"})
+	bare := recordCard(t, svc, model.RecordRequest{Workspace: ws, Title: "bare status one", ErrorOutput: "exit status 1\n"})
+	bareAgain := recordCard(t, svc, model.RecordRequest{Workspace: ws, Title: "bare status one again", ErrorOutput: "exit status 1\n"})
+	if first.Deduplicated || second.Deduplicated || second.ID == first.ID {
+		t.Fatalf("cards with different errors collapsed: first %+v second %+v", first, second)
+	}
+	if bare.Deduplicated || bareAgain.Deduplicated || bare.ID == bareAgain.ID {
+		t.Fatalf("cards whose only identity is a bare exit status were merged: %+v %+v", bare, bareAgain)
+	}
+}

@@ -23,6 +23,11 @@ var (
 	reLocSuffix = regexp.MustCompile(`(?::\d+)+:*$`)
 	reDigits    = regexp.MustCompile(`\d+`)
 
+	// reGenericExitLine matches a line that holds nothing but a process exit status, such as the "exit status 1" trailer
+	// that go run and make print after any failure. It says that a command failed, never why, so it must not stand in
+	// for the line that names the error.
+	reGenericExitLine = regexp.MustCompile(`(?i)^(?:\w+\s+)?exit(?:ed)?(?:\s+with)?\s+(?:status|code)\s*[:=]?\s*-?\d+\.?$`)
+
 	// reSignatureLine selects the lines that describe a failure: failure vocabulary, diagnostic codes, and file:line references.
 	reSignatureLine = regexp.MustCompile(`(?i)\b(?:error|fail(?:ed|ure|s)?|panic|fatal|exception|traceback|undefined|cannot|invalid|unexpected|not found|no such|denied|warning|assert\w*|expected|timed out|timeout|segmentation|signal|killed|exit status|exited|overflow|refused|unresolved|missing|mismatch|race)\b|[A-Za-z]*(?:Error|Exception)\b|\bTS\d{4}\b|\b[A-Z]\d{4}\b|\.[A-Za-z0-9]+:<n>`)
 )

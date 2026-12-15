@@ -260,3 +260,58 @@ func TestNonCollisionAcrossDistinctFailures(t *testing.T) {
 		t.Fatalf("distinct TypeScript codes must produce distinct fingerprints")
 	}
 }
+
+func TestGenericExitStatusTrailerDoesNotReplaceTheErrorLine(t *testing.T) {
+	t.Parallel()
+	shell := Extract(Input{RawOutput: "ops/vault/run.sh: line 14: VAULT_ENDPOINT: unbound variable\nexit status 1\n"})
+	yaml := Extract(Input{RawOutput: "yaml: line 38: mapping values are not allowed in this context\nexit status 1\n"})
+	tls := Extract(Input{RawOutput: "curl: (60) SSL certificate problem: self-signed certificate in certificate chain\nexit status 60\n"})
+
+	if !strings.Contains(shell.ErrorPattern, "unbound variable") {
+		t.Fatalf("shell ErrorPattern = %q, want the unbound variable line", shell.ErrorPattern)
+	}
+	if !strings.Contains(yaml.ErrorPattern, "mapping values are not allowed") {
+		t.Fatalf("yaml ErrorPattern = %q, want the mapping values line", yaml.ErrorPattern)
+	}
+	if !strings.Contains(tls.ErrorPattern, "SSL certificate problem") {
+		t.Fatalf("tls ErrorPattern = %q, want the certificate line", tls.ErrorPattern)
+	}
+	if shell.FPApp == yaml.FPApp || shell.FPApp == tls.FPApp || yaml.FPApp == tls.FPApp {
+		t.Fatalf("distinct shell failures that share an exit status trailer must not share FPApp: %q %q %q", shell.FPApp, yaml.FPApp, tls.FPApp)
+	}
+	if shell.FPAll == yaml.FPAll || shell.FPAll == tls.FPAll {
+		t.Fatalf("distinct shell failures that share an exit status trailer must not share FPAll")
+	}
+}
+
+func TestGenericExitStatusTrailerFollowsTheSubstantiveLines(t *testing.T) {
+	t.Parallel()
+	got := Extract(Input{RawOutput: "exit status 3\nerror: cannot read config\n"})
+	if got.ErrorPattern != "error: cannot read config" {
+		t.Fatalf("ErrorPattern = %q, want the error line even when the trailer comes first", got.ErrorPattern)
+	}
+	if len(got.NormalizedLines) != 2 || got.NormalizedLines[0] != "error: cannot read config" {
+		t.Fatalf("NormalizedLines = %q, want the error line first and the trailer last", got.NormalizedLines)
+	}
+}
+
+func TestGenericExitStatusAloneHasNoFingerprint(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{"exit status 1\n", "exit status 2\n", "Command exited with code 7.\n", "exit code 1"} {
+		got := Extract(Input{RawOutput: raw})
+		if got.FPApp != "" || got.FPAll != "" {
+			t.Fatalf("Extract(%q) fingerprints = %q %q, want none: a bare exit status identifies no failure", raw, got.FPApp, got.FPAll)
+		}
+	}
+	if got := Extract(Input{RawOutput: "boom: disk full\nexit status 1\n"}); got.FPApp == "" || got.FPAll == "" {
+		t.Fatalf("a failure with an error line must keep its fingerprints, got %q %q", got.FPApp, got.FPAll)
+	}
+}
+
+func TestExitStatusInsideAMessageStaysASignatureLine(t *testing.T) {
+	t.Parallel()
+	got := Extract(Input{RawOutput: "worker exited unexpectedly after 3 retries\n"})
+	if got.ErrorPattern != "worker exited unexpectedly after 3 retries" {
+		t.Fatalf("ErrorPattern = %q, want the full message", got.ErrorPattern)
+	}
+}

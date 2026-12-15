@@ -181,6 +181,20 @@ func (a analysis) identities(sig []string) (app, all []string) {
 	return app, all
 }
 
+// identityless reports whether the only identity of the failure is a bare exit status line: no test, frame,
+// diagnostic, or other signature line distinguishes it from any other failing command.
+func (a analysis) identityless(sig []string) bool {
+	if len(a.tests) > 0 || len(a.frames) > 0 || len(a.diags) > 0 || len(sig) == 0 {
+		return false
+	}
+	for _, line := range sig {
+		if !isGenericExitLine(line) {
+			return false
+		}
+	}
+	return true
+}
+
 // anchors returns the anchored files, symbols, and first raise site. Raise sites prefer the innermost
 // in-app frame, then the first diagnostic file.
 func (a analysis) anchors() (files, symbols []string, raise string) {

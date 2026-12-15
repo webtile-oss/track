@@ -315,3 +315,18 @@ func TestExitStatusInsideAMessageStaysASignatureLine(t *testing.T) {
 		t.Fatalf("ErrorPattern = %q, want the full message", got.ErrorPattern)
 	}
 }
+
+func TestTimestampedFramingLineDoesNotLeadAnUnstructuredSignature(t *testing.T) {
+	t.Parallel()
+	vault := Extract(Input{RawOutput: "2026-03-14T09:00:00Z bash\nops/vault/run.sh: line 14: VAULT_ENDPOINT: unbound variable\nexit status 1\n"})
+	build := Extract(Input{RawOutput: "2026-03-14T09:00:00Z bash\nops/build/run.sh: line 14: BUILD_ENDPOINT: unbound variable\nexit status 1\n"})
+	if !strings.Contains(vault.ErrorPattern, "VAULT_ENDPOINT") {
+		t.Fatalf("ErrorPattern = %q, want the unbound variable line and not the timestamped label", vault.ErrorPattern)
+	}
+	if vault.FPApp == build.FPApp || vault.FPAll == build.FPAll {
+		t.Fatalf("scripts that print the same timestamped label must not share a fingerprint")
+	}
+	if label := Extract(Input{RawOutput: "2026-03-14T09:00:00Z bash\nexit status 1\n"}); label.FPApp != "" || label.FPAll != "" {
+		t.Fatalf("a timestamped label and an exit status identify no failure, got %q %q", label.FPApp, label.FPAll)
+	}
+}

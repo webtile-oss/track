@@ -76,7 +76,7 @@ func BenchmarkLookup10k(b *testing.B) {
 		b.ReportMetric(dbBytes, "db-bytes")
 		for i := range b.N {
 			id := (i * 104729) % cards
-			got, _, err := s.LookupLexical(ctx, []string{fmt.Sprintf("rare%06d", id)}, 3, 0.25)
+			got, _, err := s.LookupLexical(ctx, []string{fmt.Sprintf("rare%06d", id)}, 3, 0.25, model.LexicalAndThenOr)
 			if err != nil || len(got) != 1 {
 				b.Fatalf("rare lookup %d: %d results, err %v", id, len(got), err)
 			}
@@ -86,7 +86,7 @@ func BenchmarkLookup10k(b *testing.B) {
 	b.Run("common_token_lexical_pruned", func(b *testing.B) {
 		b.ReportMetric(dbBytes, "db-bytes")
 		for range b.N {
-			got, stats, err := s.LookupLexical(ctx, []string{"panic", "word0042", "word0043"}, 3, 0.25)
+			got, stats, err := s.LookupLexical(ctx, []string{"panic", "word0042", "word0043"}, 3, 0.25, model.LexicalAndThenOr)
 			if err != nil {
 				b.Fatalf("common lookup: %v", err)
 			}

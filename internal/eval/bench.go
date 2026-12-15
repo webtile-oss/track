@@ -169,21 +169,21 @@ func measureCases(ctx context.Context, st *store.SQLiteStore, c perfCorpus, samp
 	}
 	rare := func(i int) (bool, error) {
 		id := sampleID(i, n)
-		hits, _, err := st.LookupLexical(ctx, []string{uniqueOf(id)}, perfExactResultLimit, config.DefaultDFMaxRatio)
+		hits, _, err := st.LookupLexical(ctx, []string{uniqueOf(id)}, perfExactResultLimit, config.DefaultDFMaxRatio, model.LexicalAndThenOr)
 		if err != nil {
 			return false, err
 		}
 		return len(hits) == 1 && hits[0].Card.ID == c.cards[id].ID, nil
 	}
 	commonProbe := func(int) (bool, error) {
-		hits, stats, err := st.LookupLexical(ctx, common, perfExactResultLimit, config.DefaultDFMaxRatio)
+		hits, stats, err := st.LookupLexical(ctx, common, perfExactResultLimit, config.DefaultDFMaxRatio, model.LexicalAndThenOr)
 		if err != nil {
 			return false, err
 		}
 		return len(hits) > 0 && len(stats.PrunedTokens) == 1, nil
 	}
 	unseen := func(int) (bool, error) {
-		hits, _, err := st.LookupLexical(ctx, []string{perfUnseenFirst, perfUnseenSecond}, perfExactResultLimit, config.DefaultDFMaxRatio)
+		hits, _, err := st.LookupLexical(ctx, []string{perfUnseenFirst, perfUnseenSecond}, perfExactResultLimit, config.DefaultDFMaxRatio, model.LexicalAndThenOr)
 		if err != nil {
 			return false, err
 		}

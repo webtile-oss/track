@@ -1295,3 +1295,102 @@ func TestRecordKeepsShellCardsWithSharedExitStatusTrailerApart(t *testing.T) {
 		t.Fatalf("cards whose only identity is a bare exit status were merged: %+v %+v", bare, bareAgain)
 	}
 }
+
+// rustMissingMethod is the rustc JSON diagnostic of a missing trait method import in crates/codec/src/lib.rs.
+const rustMissingMethod = `{"$message_type":"diagnostic","message":"no method named ` + "`encode_v2`" + ` found for struct ` + "`CodecFrame`" + ` in the current scope","code":{"code":"E0599","explanation":null},"level":"error","spans":[{"file_name":"crates/codec/src/lib.rs","line_start":80,"is_primary":true}],"children":[],"rendered":"error[E0599]: no method named ` + "`encode_v2`" + ` found for struct ` + "`CodecFrame`" + ` in the current scope\n --> crates/codec/src/lib.rs:80:9\n"}`
+
+// seedRustCardWithFillers records the Rust card and four unrelated filler cards, so the store is not a one-card
+// corpus where no term can be pruned as common.
+func seedRustCardWithFillers(t *testing.T, svc *Service, ws string) *model.RecordResponse {
+	t.Helper()
+	writeFile(t, ws, "crates/codec/src/lib.rs", "fn main() {}\n")
+	rust := recordCard(t, svc, model.RecordRequest{
+		Workspace:   ws,
+		Title:       "codec lib calls missing trait method encode_v2 without import",
+		ErrorOutput: rustMissingMethod,
+		Files:       []string{"crates/codec/src/lib.rs"},
+		RootCause:   "CodecExt trait not in scope",
+		FixPattern:  "import CodecExt",
+	})
+	for k := 1; k <= 4; k++ {
+		recordCard(t, svc, model.RecordRequest{
+			Workspace:    ws,
+			Title:        fmt.Sprintf("filler card %d", k),
+			ErrorPattern: fmt.Sprintf("filler_err_xyz_%d", k),
+			RootCause:    "filler",
+		})
+	}
+	return rust
+}
+
+func TestHookStaysSilentOnAFailureInAnotherLanguage(t *testing.T) {
+	ws := t.TempDir()
+	svc := newTestService(t)
+	seedRustCardWithFillers(t, svc, ws)
+	const python = "Traceback (most recent call last):\n  File \"py/parquet/compact.py\", line 7, in <module>\n    import pyarrow.dataset as ds\nModuleNotFoundError: No module named 'pyarrow'\n"
+
+	got := runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: "s1", Phase: "post", ToolName: "Bash", Command: "pytest", Output: python, ExitCode: 1, HasExit: true})
+	if got.Action != "silent" || len(got.Cards) != 0 {
+		t.Fatalf("hook on a Python failure = %q with %d cards, want silent: the only card describes a Rust diagnostic", got.Action, len(got.Cards))
+	}
+	if resp := lookupStatus(t, svc, model.LookupRequest{Workspace: ws, ErrorOutput: python}); resp.Status != model.StatusNone || len(resp.Cards) != 0 {
+		t.Fatalf("lookup of a Python failure = %+v, want none", resp)
+	}
+}
+
+func TestHookInjectsTheCardOfARepeatedFailure(t *testing.T) {
+	ws := t.TempDir()
+	svc := newTestService(t)
+	rust := seedRustCardWithFillers(t, svc, ws)
+
+	got := runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: "s1", Phase: "post", ToolName: "Bash", Command: "cargo build", Output: rustMissingMethod, ExitCode: 101, HasExit: true})
+	if got.Action != "inject_card" || got.CardID != rust.ID {
+		t.Fatalf("hook on the recorded failure = %q card %q, want inject_card with %s", got.Action, got.CardID, rust.ID)
+	}
+}
+
+func TestHookInjectsARepeatWhoseValueChanged(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, ws, "internal/ledger/post.go", "package ledger\n")
+	svc := newTestService(t)
+	card := recordCard(t, svc, model.RecordRequest{
+		Workspace:   ws,
+		Title:       "ledger post passes an int where round wants float64",
+		ErrorOutput: "# example.com/app/internal/ledger\ninternal/ledger/post.go:42:14: cannot use amount (variable of type int) as float64 value in argument to round\nFAIL\texample.com/app/internal/ledger [build failed]\n",
+		Files:       []string{"internal/ledger/post.go"},
+	})
+	for k := 1; k <= 8; k++ {
+		recordCard(t, svc, model.RecordRequest{Workspace: ws, Title: fmt.Sprintf("filler card %d", k), ErrorPattern: fmt.Sprintf("filler_err_xyz_%d", k)})
+	}
+
+	reworded := "# example.com/app/internal/ledger\ninternal/ledger/post.go:58:14: cannot use amount (variable of type int64) as float64 value in argument to round\nFAIL\texample.com/app/internal/ledger [build failed]\n"
+	got := runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: "s1", Phase: "post", ToolName: "Bash", Command: "go build ./...", Output: reworded, ExitCode: 1, HasExit: true})
+	if got.Action != "inject_card" || got.CardID != card.ID {
+		t.Fatalf("hook on the failure with another type name = %q card %q, want inject_card with %s", got.Action, got.CardID, card.ID)
+	}
+
+	elsewhere := "# example.com/app/internal/billing\ninternal/billing/invoice.go:58:14: cannot use total (variable of type int64) as float64 value in argument to round\nFAIL\texample.com/app/internal/billing [build failed]\n"
+	if quiet := runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: "s2", Phase: "post", ToolName: "Bash", Command: "go build ./...", Output: elsewhere, ExitCode: 1, HasExit: true}); quiet.Action != "silent" {
+		t.Fatalf("hook on the same message in another file = %q, want silent: only the file ties the card to the failure", quiet.Action)
+	}
+}
+
+func TestExploreLookupStillWidensToAnyTermButObservedFailureDoesNot(t *testing.T) {
+	ws := t.TempDir()
+	svc := newTestService(t)
+	for i := range 6 {
+		recordCard(t, svc, model.RecordRequest{Workspace: ws, Title: fmt.Sprintf("scheduler stall number %d", i), Symbols: []string{fmt.Sprintf("Stall%d", i)}, ErrorPattern: "scheduler stalls under load"})
+	}
+	recordCard(t, svc, model.RecordRequest{Workspace: ws, Title: "unrelated card about queues", Symbols: []string{"DrainQueue"}, ErrorPattern: "queue drain blocks"})
+
+	// A free-text query that names one real term and one invented term still finds the card: exploration may widen.
+	explore := lookupStatus(t, svc, model.LookupRequest{Workspace: ws, Query: "DrainQueue zzzunseenword"})
+	if explore.Status != model.StatusFound || len(explore.Cards) == 0 || explore.Cards[0].Match.Basis != "lexical_bm25_or" {
+		t.Fatalf("exploratory lookup = %+v, want a lexical_bm25_or hit", explore)
+	}
+	// The same words in an observed failure never widen to any term.
+	observed := lookupStatus(t, svc, model.LookupRequest{Workspace: ws, ErrorOutput: "DrainQueue zzzunseenword"})
+	if observed.Status != model.StatusNone || len(observed.Cards) != 0 {
+		t.Fatalf("observed-failure lookup = %+v, want none", observed)
+	}
+}

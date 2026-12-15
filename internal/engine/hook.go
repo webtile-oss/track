@@ -107,7 +107,7 @@ func (s *Service) hookFailure(ctx context.Context, req model.HookEventRequest) (
 		return nil, err
 	}
 	defer l.release()
-	resp, err := s.lookupWith(ctx, l, model.LookupRequest{ErrorOutput: req.Output}, sig)
+	resp, err := s.lookupWith(ctx, l, model.LookupRequest{ErrorOutput: req.Output}, sig, lookupObserved)
 	if err != nil {
 		return nil, err
 	}

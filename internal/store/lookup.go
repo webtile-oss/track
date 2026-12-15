@@ -224,13 +224,14 @@ func (s *SQLiteStore) anchorOverlap(ctx context.Context, cardIDs, files, symbols
 //
 // Tokens are split into words, deduplicated, and capped at 64. Each term's document frequency comes
 // from cards_fts_vocab, and terms whose frequency ratio exceeds dfMaxRatio are pruned, except the two
-// rarest. The surviving terms run as an AND query. The OR form runs only when the AND query returns fewer
-// than three cards. Scores are positive, larger is better.
+// rarest. The surviving terms run as an AND query. With LexicalAndThenOr the OR form runs when the AND
+// query returns fewer than three cards; with LexicalAndOnly it never runs. Scores are positive, larger is better.
 //
-// QueryStats reports the indexed document count, the kept and pruned terms, the IDF mass of all terms, the
-// largest IDF mass matched by a returned card, and whether the OR fallback ran. The IDF of a term is
-// ln((N+1)/(df+1)) + 1.
-func (s *SQLiteStore) LookupLexical(ctx context.Context, tokens []string, limit int, dfMaxRatio float64) ([]model.ScoredCard, model.QueryStats, error) {
+// QueryStats reports the indexed document count, the kept and pruned terms, the IDF mass of the surviving
+// terms, the surviving terms that no card contains, the largest IDF mass of surviving terms that a returned
+// card matched, and whether the OR fallback ran. Each card's MatchedTokens are surviving terms as well. The
+// IDF of a term is ln((N+1)/(df+1)) + 1.
+func (s *SQLiteStore) LookupLexical(ctx context.Context, tokens []string, limit int, dfMaxRatio float64, mode model.LexicalMode) ([]model.ScoredCard, model.QueryStats, error) {
 	if dfMaxRatio <= 0 || dfMaxRatio > 1 {
 		return nil, model.QueryStats{}, terr.New(terr.CodeInvalidRequest, fmt.Sprintf("df max ratio must be in (0, 1], got %v", dfMaxRatio))
 	}
@@ -248,16 +249,24 @@ func (s *SQLiteStore) LookupLexical(ctx context.Context, tokens []string, limit 
 	if err != nil {
 		return nil, stats, classify("read term document frequencies", err)
 	}
-	idf := make(map[string]float64, len(terms))
-	for _, term := range terms {
-		idf[term] = inverseDocFreq(df[term], total)
-		stats.TotalIDFMass += idf[term]
-	}
 	stats.SurvivingTokens, stats.PrunedTokens = pruneTerms(terms, df, total, dfMaxRatio)
 	if len(stats.SurvivingTokens) == 0 {
 		return nil, stats, nil
 	}
-	hits, usedOr, err := s.lexicalHits(ctx, stats.SurvivingTokens, limit)
+	idf := make(map[string]float64, len(stats.SurvivingTokens))
+	for _, term := range stats.SurvivingTokens {
+		idf[term] = inverseDocFreq(df[term], total)
+		stats.TotalIDFMass += idf[term]
+		if df[term] == 0 {
+			stats.NovelTokens = append(stats.NovelTokens, term)
+			stats.NovelIDFMass += idf[term]
+		}
+	}
+	if mode == model.LexicalAndOnly && len(stats.NovelTokens) > 0 {
+		// No card contains a term that the index has never seen, so the AND form cannot match.
+		return nil, stats, nil
+	}
+	hits, usedOr, err := s.lexicalHits(ctx, stats.SurvivingTokens, limit, mode)
 	if err != nil {
 		return nil, stats, classify("lexical lookup", err)
 	}
@@ -268,7 +277,7 @@ func (s *SQLiteStore) LookupLexical(ctx context.Context, tokens []string, limit 
 	}
 	out := make([]model.ScoredCard, 0, len(hits))
 	for _, h := range hits {
-		matched := matchedTerms(terms, h.stored.Doc)
+		matched := matchedTerms(stats.SurvivingTokens, h.stored.Doc)
 		var mass float64
 		for _, term := range matched {
 			mass += idf[term]
@@ -286,16 +295,16 @@ func (s *SQLiteStore) LookupLexical(ctx context.Context, tokens []string, limit 
 }
 
 // lexicalHits returns up to limit hits for the kept terms. The AND form runs first. The OR form runs
-// only when the AND form returns fewer than lexicalOrFallbackRows cards and there are at least two terms.
-// usedOr reports whether the OR form ran.
-func (s *SQLiteStore) lexicalHits(ctx context.Context, kept []string, limit int) ([]hit, bool, error) {
+// only in LexicalAndThenOr mode, when the AND form returns fewer than lexicalOrFallbackRows cards and there are
+// at least two terms. usedOr reports whether the OR form ran.
+func (s *SQLiteStore) lexicalHits(ctx context.Context, kept []string, limit int, mode model.LexicalMode) ([]hit, bool, error) {
 	probe := max(limit, lexicalOrFallbackRows)
 	hits, err := s.ftsHits(ctx, ftsLexicalSQL, matchExpression(kept, " "), probe)
 	if err != nil {
 		return nil, false, err
 	}
 	usedOr := false
-	if len(hits) < lexicalOrFallbackRows && len(kept) > 1 {
+	if mode == model.LexicalAndThenOr && len(hits) < lexicalOrFallbackRows && len(kept) > 1 {
 		usedOr = true
 		hits, err = s.ftsHits(ctx, ftsLexicalSQL, matchExpression(kept, " OR "), probe)
 		if err != nil {

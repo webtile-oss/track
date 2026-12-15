@@ -99,3 +99,20 @@ func TestRepeatsDifferFromRecordedRendering(t *testing.T) {
 		}
 	}
 }
+
+// TestUnseenFailuresStaySilentWhileRepeatsAreRetrieved holds the precision floor: at least 95% of the unseen failures
+// return nothing, and every repeat of a recorded failure, including the repeat whose values changed, is still the
+// first card.
+func TestUnseenFailuresStaySilentWhileRepeatsAreRetrieved(t *testing.T) {
+	requireGit(t)
+	ret, sil, err := runRetrieval(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatalf("runRetrieval: %v", err)
+	}
+	if sil.Silent.Value < 0.95 {
+		t.Fatalf("unseen silence = %d/%d (%v), want at least 95%%; found: %+v", sil.Silent.Hits, sil.Silent.Total, sil.Silent.Value, sil.Found)
+	}
+	if ret.RecallAt1.Hits != ret.RecallAt1.Total || ret.RecallAt3.Hits != ret.RecallAt3.Total {
+		t.Fatalf("recall@1 = %+v, recall@3 = %+v, want every repeat retrieved first", ret.RecallAt1, ret.RecallAt3)
+	}
+}

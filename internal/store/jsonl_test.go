@@ -103,7 +103,7 @@ func TestJSONLRoundTripIsByteStableAndIdempotent(t *testing.T) {
 	if err != nil || len(exact) != 1 || exact[0].Card.ID != "pat_j1" {
 		t.Fatalf("imported card not recallable: %v, err %v", idsOf(exact), err)
 	}
-	lexical, _, err := dst.LookupLexical(ctx, []string{"zephyr"}, 5, 0.25)
+	lexical, _, err := dst.LookupLexical(ctx, []string{"zephyr"}, 5, 0.25, model.LexicalAndThenOr)
 	if err != nil {
 		t.Fatalf("LookupLexical: %v", err)
 	}

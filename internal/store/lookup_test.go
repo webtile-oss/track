@@ -132,7 +132,7 @@ func TestLookupLexicalRanksWithStatsAndOrFallback(t *testing.T) {
 	seedDoc(t, s, "pat_c", model.SearchDocument{Text: "gamma delta"})
 	seedDoc(t, s, "pat_d", model.SearchDocument{Text: "delta"})
 
-	got, stats, err := s.LookupLexical(ctx, []string{"alpha", "gamma"}, 5, 0.25)
+	got, stats, err := s.LookupLexical(ctx, []string{"alpha", "gamma"}, 5, 0.25, model.LexicalAndThenOr)
 	if err != nil {
 		t.Fatalf("LookupLexical: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestLookupLexicalAndBeforeOr(t *testing.T) {
 	seedDoc(t, s, "pat_d5", model.SearchDocument{Text: "gamma delta"})
 
 	// alpha and beta both match three or more cards with AND, so the OR form must not run.
-	and, stats, err := s.LookupLexical(ctx, []string{"alpha", "beta"}, 5, 0.25)
+	and, stats, err := s.LookupLexical(ctx, []string{"alpha", "beta"}, 5, 0.25, model.LexicalAndThenOr)
 	if err != nil {
 		t.Fatalf("LookupLexical and: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestLookupLexicalAndBeforeOr(t *testing.T) {
 
 	// With three terms, alpha (4 of 5 documents) is pruned. beta and gamma are kept. AND matches only
 	// pat_d1, so the lookup falls back to OR and finds pat_d2, pat_d3, and pat_d5 too.
-	or, stats, err := s.LookupLexical(ctx, []string{"alpha", "beta", "gamma"}, 5, 0.25)
+	or, stats, err := s.LookupLexical(ctx, []string{"alpha", "beta", "gamma"}, 5, 0.25, model.LexicalAndThenOr)
 	if err != nil {
 		t.Fatalf("LookupLexical or: %v", err)
 	}
@@ -225,7 +225,7 @@ func TestLookupLexicalDFPruningKeepsRareTokens(t *testing.T) {
 		seedDoc(t, s, fmt.Sprintf("pat_df_%02d", i), model.SearchDocument{Text: strings.Join(words, " ")})
 	}
 
-	got, stats, err := s.LookupLexical(ctx, []string{"panic", "zephyr", "quark"}, 10, 0.25)
+	got, stats, err := s.LookupLexical(ctx, []string{"panic", "zephyr", "quark"}, 10, 0.25, model.LexicalAndThenOr)
 	if err != nil {
 		t.Fatalf("LookupLexical: %v", err)
 	}
@@ -247,7 +247,7 @@ func TestLookupLexicalDFPruningKeepsRareTokens(t *testing.T) {
 	}
 
 	// A query made only of a common token prunes everything, so it returns nothing.
-	none, stats, err := s.LookupLexical(ctx, []string{"panic"}, 10, 0.25)
+	none, stats, err := s.LookupLexical(ctx, []string{"panic"}, 10, 0.25, model.LexicalAndThenOr)
 	if err != nil {
 		t.Fatalf("LookupLexical common: %v", err)
 	}
@@ -271,7 +271,7 @@ func TestLookupLexicalSanitizesFTSSpecialCharacters(t *testing.T) {
 	}
 
 	tokens := []string{`"NEAR"`, "NOT", "a:b", "c-d", `"quoted"`, "foo*", "OR)", "(x", `col:"x"`, "^start", `a"b`, "NEAR(", "x y", "*", ":", `""`}
-	got, stats, err := s.LookupLexical(ctx, tokens, 5, 0.25)
+	got, stats, err := s.LookupLexical(ctx, tokens, 5, 0.25, model.LexicalAndThenOr)
 	if err != nil {
 		t.Fatalf("LookupLexical with operator characters: %v", err)
 	}
@@ -283,12 +283,12 @@ func TestLookupLexicalSanitizesFTSSpecialCharacters(t *testing.T) {
 	}
 
 	// Tokens made only of punctuation have no words, so they must produce no query and no error.
-	punct, _, err := s.LookupLexical(ctx, []string{`"`, "*", ":", "()", `""`}, 5, 0.25)
+	punct, _, err := s.LookupLexical(ctx, []string{`"`, "*", ":", "()", `""`}, 5, 0.25, model.LexicalAndThenOr)
 	if err != nil || len(punct) != 0 {
 		t.Fatalf("punctuation-only tokens: results %v err %v", idsOf(punct), err)
 	}
 
-	_, _, err = s.LookupLexical(ctx, []string{"x"}, 5, 0)
+	_, _, err = s.LookupLexical(ctx, []string{"x"}, 5, 0, model.LexicalAndThenOr)
 	requireCode(t, err, terr.CodeInvalidRequest)
 }
 
@@ -350,5 +350,79 @@ func TestQueryDocFreqCountsActiveDocuments(t *testing.T) {
 	want := map[string]int{"alpha": 2, "missing": 0, "term": 0, "beta": 1}
 	if !reflect.DeepEqual(df, want) {
 		t.Fatalf("df = %v, want %v", df, want)
+	}
+}
+
+func TestLookupLexicalAndOnlyNeverWidensToOr(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+	seedDoc(t, s, "pat_a", model.SearchDocument{Text: "alpha beta"})
+	seedDoc(t, s, "pat_b", model.SearchDocument{Text: "gamma delta"})
+	seedDoc(t, s, "pat_c", model.SearchDocument{Text: "epsilon zeta"})
+
+	// Only OR could find a card here: no card holds both alpha and gamma.
+	widened, stats, err := s.LookupLexical(ctx, []string{"alpha", "gamma"}, 5, 1.0, model.LexicalAndThenOr)
+	if err != nil || len(widened) == 0 || !stats.UsedOrFallback || widened[0].Basis != basisLexicalOr {
+		t.Fatalf("AND-then-OR = %v %+v err %v, want an OR hit", idsOf(widened), stats, err)
+	}
+	strict, stats, err := s.LookupLexical(ctx, []string{"alpha", "gamma"}, 5, 1.0, model.LexicalAndOnly)
+	if err != nil {
+		t.Fatalf("LookupLexical AND only: %v", err)
+	}
+	if len(strict) != 0 || stats.UsedOrFallback {
+		t.Fatalf("AND-only = %v fallback %v, want nothing and no OR", idsOf(strict), stats.UsedOrFallback)
+	}
+	both, _, err := s.LookupLexical(ctx, []string{"alpha", "beta"}, 5, 1.0, model.LexicalAndOnly)
+	if err != nil || len(both) != 1 || both[0].Card.ID != "pat_a" || both[0].Basis != basisLexical {
+		t.Fatalf("AND-only with every term present = %v err %v, want pat_a with the AND basis", idsOf(both), err)
+	}
+}
+
+func TestLookupLexicalStatsCountOnlySurvivingTerms(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+	// 40 cards. "panic" is in 30 of them and is pruned. "zephyr" is in one card and "quark" in two.
+	for i := range 40 {
+		words := []string{fmt.Sprintf("filler%02d", i)}
+		if i%4 != 0 {
+			words = append(words, "panic")
+		}
+		switch i {
+		case 0:
+			words = append(words, "zephyr", "quark", "panic")
+		case 1:
+			words = append(words, "quark")
+		}
+		seedDoc(t, s, fmt.Sprintf("pat_%02d", i), model.SearchDocument{Text: strings.Join(words, " ")})
+	}
+
+	got, stats, err := s.LookupLexical(ctx, []string{"panic", "zephyr", "quark", "neverseen"}, 10, 0.25, model.LexicalAndThenOr)
+	if err != nil {
+		t.Fatalf("LookupLexical: %v", err)
+	}
+	if !reflect.DeepEqual(stats.PrunedTokens, []string{"panic"}) {
+		t.Fatalf("PrunedTokens = %v, want [panic]", stats.PrunedTokens)
+	}
+	wantMass := inverseDocFreq(1, 40) + inverseDocFreq(2, 40) + inverseDocFreq(0, 40)
+	if !approxEqual(stats.TotalIDFMass, wantMass) {
+		t.Fatalf("TotalIDFMass = %v, want %v: the pruned term must add no mass", stats.TotalIDFMass, wantMass)
+	}
+	if !reflect.DeepEqual(stats.NovelTokens, []string{"neverseen"}) || !approxEqual(stats.NovelIDFMass, inverseDocFreq(0, 40)) {
+		t.Fatalf("novel tokens %v mass %v, want [neverseen] with its own mass", stats.NovelTokens, stats.NovelIDFMass)
+	}
+	if len(got) == 0 || got[0].Card.ID != "pat_00" {
+		t.Fatalf("results = %v, want pat_00 first", idsOf(got))
+	}
+	if !reflect.DeepEqual(got[0].MatchedTokens, []string{"zephyr", "quark"}) {
+		t.Fatalf("MatchedTokens = %v, want the surviving terms [zephyr quark] and not the pruned panic", got[0].MatchedTokens)
+	}
+	if want := inverseDocFreq(1, 40) + inverseDocFreq(2, 40); !approxEqual(stats.MatchedIDFMass, want) {
+		t.Fatalf("MatchedIDFMass = %v, want %v: the pruned term must not count as matched", stats.MatchedIDFMass, want)
+	}
+
+	// A term that no card holds cannot match under AND, so the strict form does not even run the query.
+	strict, stats, err := s.LookupLexical(ctx, []string{"zephyr", "neverseen"}, 10, 0.25, model.LexicalAndOnly)
+	if err != nil || len(strict) != 0 || !reflect.DeepEqual(stats.NovelTokens, []string{"neverseen"}) {
+		t.Fatalf("AND-only with an unseen term = %v %+v err %v, want nothing", idsOf(strict), stats, err)
 	}
 }

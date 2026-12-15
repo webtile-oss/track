@@ -128,16 +128,14 @@ func Extract(in Input) Extracted {
 
 // signatureLines keeps the masked lines that describe the failure. When no line matches the
 // signature vocabulary, every focus line is kept so the fingerprint still reflects the output.
-// A bare exit status trailer such as "exit status 1" never leads: it is kept only after the lines
-// that name the error, so that the first signature line is always the substantive one. It stands
-// alone only when the output holds nothing else.
+// Two kinds of line never lead, because they say nothing about why the command failed: a bare exit
+// status trailer such as "exit status 1", and a timestamped log framing line such as "<ts> bash".
+// They are kept after the lines that name the error, so the first signature line is always the
+// substantive one, and they stand first only when the output holds nothing else.
 func signatureLines(focus []string) []string {
-	var sig, trailers []string
+	var sig, framing, trailers []string
 	for _, line := range focus {
-		if strings.Contains(line, "+0x<hex>") {
-			continue
-		}
-		if !reSignatureLine.MatchString(line) {
+		if strings.Contains(line, "+0x<hex>") || !reSignatureLine.MatchString(line) {
 			continue
 		}
 		if isGenericExitLine(line) {
@@ -147,15 +145,28 @@ func signatureLines(focus []string) []string {
 		sig = append(sig, line)
 	}
 	if len(sig) == 0 {
+		trailers = nil
 		for _, line := range focus {
-			if isGenericExitLine(line) {
+			switch {
+			case isGenericExitLine(line):
 				trailers = append(trailers, line)
-				continue
+			case isLogFraming(line):
+				framing = append(framing, line)
+			default:
+				sig = append(sig, line)
 			}
-			sig = append(sig, line)
 		}
 	}
-	return dedupe(append(sig, trailers...))
+	if len(sig) == 0 {
+		sig, framing = framing, nil
+	}
+	return dedupe(append(append(sig, framing...), trailers...))
+}
+
+// isLogFraming reports whether line starts with a masked timestamp or clock time, as the log lines of CI steps and
+// scripts do before they say anything.
+func isLogFraming(line string) bool {
+	return strings.HasPrefix(line, "<ts>") || strings.HasPrefix(line, "<time>")
 }
 
 // isGenericExitLine reports whether line is only a process exit status.

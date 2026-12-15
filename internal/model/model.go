@@ -199,14 +199,31 @@ type ScoredCard struct {
 	MatchedIDFMass float64
 }
 
-// QueryStats summarizes DF-pruning and IDF mass for strict relevance cutoff decisions.
+// LexicalMode selects how LookupLexical combines the query terms that survive document-frequency pruning.
+type LexicalMode int
+
+const (
+	// LexicalAndThenOr requires every surviving term, and also accepts any of them when fewer than three cards
+	// contain them all. It suits free-text exploration.
+	LexicalAndThenOr LexicalMode = iota
+	// LexicalAndOnly requires every surviving term and never widens to any of them. It suits matching an observed
+	// failure, where a card that shares only some terms describes another failure.
+	LexicalAndOnly
+)
+
+// QueryStats summarizes DF-pruning and IDF mass for strict relevance cutoff decisions. The IDF masses cover the
+// surviving terms only, so a term that was pruned as too common neither adds to the mass a card must cover nor
+// counts toward the mass a card matched.
 type QueryStats struct {
 	TotalDocs       int
 	SurvivingTokens []string
 	PrunedTokens    []string
-	TotalIDFMass    float64
-	MatchedIDFMass  float64
-	UsedOrFallback  bool
+	// NovelTokens are the surviving terms that no indexed card contains, and NovelIDFMass is their IDF mass.
+	NovelTokens    []string
+	NovelIDFMass   float64
+	TotalIDFMass   float64
+	MatchedIDFMass float64
+	UsedOrFallback bool
 }
 
 // CardFilter narrows ListCards queries.
@@ -512,7 +529,7 @@ type Store interface {
 	ListCards(ctx context.Context, filter CardFilter) ([]Card, error)
 	LookupExact(ctx context.Context, fpApp, fpAll string, algoVersion, limit int) ([]ScoredCard, error)
 	LookupDiagnostic(ctx context.Context, diagCode string, files, symbols []string, limit int) ([]ScoredCard, error)
-	LookupLexical(ctx context.Context, tokens []string, limit int, dfMaxRatio float64) ([]ScoredCard, QueryStats, error)
+	LookupLexical(ctx context.Context, tokens []string, limit int, dfMaxRatio float64, mode LexicalMode) ([]ScoredCard, QueryStats, error)
 	LookupTrigram(ctx context.Context, query string, limit int) ([]ScoredCard, error)
 	QueryDocFreq(ctx context.Context, tokens []string) (map[string]int, int, error)
 	UpsertCoChange(ctx context.Context, edges []CoChangeEdge) error

@@ -31,8 +31,24 @@ const (
 	trigramMinRunes = 3
 	// maxTrigramFields bounds the substrings one trigram query matches. It mirrors the store's bound.
 	maxTrigramFields = 8
+	// maxNovelMassRatio is the largest share of a failure's distinctive IDF mass that words no card contains may carry
+	// for the failure to still count as a repeat whose values changed.
+	maxNovelMassRatio = 0.25
 	// noMatchReason explains a none verdict to the caller.
 	noMatchReason = "no card cleared the relevance cutoff"
+)
+
+// lookupMode says what a lookup is for, which decides how loosely its text tiers may match.
+type lookupMode int
+
+const (
+	// lookupExplore serves a free-text symptom query: the lexical tier may widen from all terms to any term, and a
+	// card that shares two terms with the query is a hit even without a shared anchor.
+	lookupExplore lookupMode = iota
+	// lookupObserved serves an observed failure, from a hook or from error output. A card must contain every
+	// distinctive term of the failure and share an anchor with it. A card that shares only some terms describes
+	// another failure, and showing it is noise.
+	lookupObserved
 )
 
 // candidate is one card under consideration with the base relevance that its retrieval tier gave it.
@@ -56,7 +72,11 @@ func (s *Service) Lookup(ctx context.Context, req model.LookupRequest) (*model.L
 		return nil, err
 	}
 	defer l.release()
-	return s.lookupWith(ctx, l, req, extractSignature(req.ErrorOutput, "", l.ident.Root))
+	mode := lookupExplore
+	if strings.TrimSpace(req.Query) == "" && strings.TrimSpace(req.ErrorOutput) != "" {
+		mode = lookupObserved
+	}
+	return s.lookupWith(ctx, l, req, extractSignature(req.ErrorOutput, "", l.ident.Root), mode)
 }
 
 // validateLookup requires at least one query signal.
@@ -69,8 +89,8 @@ func validateLookup(req model.LookupRequest) error {
 }
 
 // lookupWith runs the tiers in order for req, with sig already extracted from its error output. It returns at
-// the first tier that accepts a card.
-func (s *Service) lookupWith(ctx context.Context, l *lease, req model.LookupRequest, sig signature.Extracted) (*model.LookupResponse, error) {
+// the first tier that accepts a card. mode sets how loosely the text tiers match.
+func (s *Service) lookupWith(ctx context.Context, l *lease, req model.LookupRequest, sig signature.Extracted, mode lookupMode) (*model.LookupResponse, error) {
 	limit := lookupLimit(req.Limit, s.cfg.MaxLookupCards)
 	files := repoPaths(l.ident.Root, slices.Concat(req.Files, sig.Files))
 	symbols := distinctTrimmed(slices.Concat(req.Symbols, sig.Symbols), maxAnchorSymbols)
@@ -110,7 +130,7 @@ func (s *Service) lookupWith(ctx context.Context, l *lease, req model.LookupRequ
 	}
 
 	tokens := signature.Tokenize(strings.Join(slices.Concat([]string{query, sig.ErrorPattern, diag}, files, symbols), " "))
-	lexical, trigram, err := s.textTiers(ctx, l, query, tokens, limit)
+	lexical, trigram, err := s.textTiers(ctx, l, query, tokens, files, symbols, limit, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -130,8 +150,10 @@ func (s *Service) lookupWith(ctx context.Context, l *lease, req model.LookupRequ
 }
 
 // textTiers runs the BM25F lexical tier and, only when that tier returned no row at all, the trigram tier.
-// Each returned hit has cleared the strict relevance cutoff of its tier.
-func (s *Service) textTiers(ctx context.Context, l *lease, query string, tokens []string, limit int) ([]model.ScoredCard, []model.ScoredCard, error) {
+// Each returned hit has cleared the strict relevance cutoff of its tier. The cutoff counts only the query terms
+// that survived document-frequency pruning: a term that most cards contain neither earns a card a place nor
+// stands as a shared anchor.
+func (s *Service) textTiers(ctx context.Context, l *lease, query string, tokens, files, symbols []string, limit int, mode lookupMode) ([]model.ScoredCard, []model.ScoredCard, error) {
 	var lexical []model.ScoredCard
 	rows := 0
 	if len(tokens) > 0 {
@@ -143,16 +165,28 @@ func (s *Service) textTiers(ctx context.Context, l *lease, query string, tokens 
 		if stats.TotalCards < smallCorpusCards {
 			dfMax = 1.0
 		}
-		hits, qstats, err := l.st.LookupLexical(ctx, tokens, limit*candidateFactor, dfMax)
+		lexicalMode := model.LexicalAndThenOr
+		if mode == lookupObserved {
+			lexicalMode = model.LexicalAndOnly
+		}
+		hits, qstats, err := l.st.LookupLexical(ctx, tokens, limit*candidateFactor, dfMax, lexicalMode)
 		if err != nil {
 			return nil, nil, err
 		}
 		rows = len(hits)
-		queryTokens := tokenSet(tokens)
+		surviving := tokenSet(qstats.SurvivingTokens)
 		lexical = filterScored(hits, func(sc model.ScoredCard) bool {
-			return massCovered(sc.MatchedIDFMass, qstats, s.cfg.MinIDFMassRatio) &&
-				(sharesAnchor(sc.Card, queryTokens) || len(sc.MatchedTokens) >= 2)
+			if !massCovered(sc.MatchedIDFMass, qstats, s.cfg.MinIDFMassRatio) {
+				return false
+			}
+			return sharesAnchor(sc.Card, surviving) || (mode == lookupExplore && len(sc.MatchedTokens) >= 2)
 		})
+		if mode == lookupObserved && len(lexical) == 0 {
+			lexical, err = s.rewordedLexical(ctx, l, qstats, files, symbols, limit, dfMax)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 
 	var trigram []model.ScoredCard
@@ -168,6 +202,44 @@ func (s *Service) textTiers(ctx context.Context, l *lease, query string, tokens 
 		})
 	}
 	return lexical, trigram, nil
+}
+
+// rewordedLexical finds the card of a failure that repeats a recorded one with a changed value, such as another type
+// name in the same compiler message. Every term of such a failure appears in the card except the changed words,
+// which no card contains. It runs only when those unseen words carry at most maxNovelMassRatio of the failure's
+// distinctive IDF mass, and it asks for every other term, so a failure made mostly of unseen words stays silent. The
+// card must also be anchored on a file or symbol that the failure names exactly, since matching words alone cannot say
+// that the failure happened in the same place.
+func (s *Service) rewordedLexical(ctx context.Context, l *lease, first model.QueryStats, files, symbols []string, limit int, dfMax float64) ([]model.ScoredCard, error) {
+	if len(first.NovelTokens) == 0 || first.TotalIDFMass <= 0 || first.NovelIDFMass > maxNovelMassRatio*first.TotalIDFMass {
+		return nil, nil
+	}
+	known := slices.DeleteFunc(slices.Clone(first.SurvivingTokens), func(tok string) bool { return slices.Contains(first.NovelTokens, tok) })
+	if len(known) == 0 || len(files)+len(symbols) == 0 {
+		return nil, nil
+	}
+	hits, qstats, err := l.st.LookupLexical(ctx, known, limit*candidateFactor, dfMax, model.LexicalAndOnly)
+	if err != nil {
+		return nil, err
+	}
+	return filterScored(hits, func(sc model.ScoredCard) bool {
+		return massCovered(sc.MatchedIDFMass, qstats, s.cfg.MinIDFMassRatio) && namesAnchorOf(sc.Card, files, symbols)
+	}), nil
+}
+
+// namesAnchorOf reports whether card names one of files or symbols exactly in its signature.
+func namesAnchorOf(card model.Card, files, symbols []string) bool {
+	for _, f := range files {
+		if slices.Contains(card.Signature.Files, f) {
+			return true
+		}
+	}
+	for _, sym := range symbols {
+		if slices.Contains(card.Signature.Symbols, sym) {
+			return true
+		}
+	}
+	return false
 }
 
 // massCovered reports whether a card whose matched tokens carry matched IDF mass covers at least ratio of the

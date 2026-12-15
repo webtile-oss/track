@@ -171,7 +171,7 @@ func TestOpenRebuildsDamagedFTSIndexFromCards(t *testing.T) {
 	if !reopened.RebuiltOnOpen() {
 		t.Fatalf("RebuiltOnOpen() = false, want true after index corruption")
 	}
-	got, _, err := reopened.LookupLexical(t.Context(), []string{"alpha", "gamma"}, 3, 0.25)
+	got, _, err := reopened.LookupLexical(t.Context(), []string{"alpha", "gamma"}, 3, 0.25, model.LexicalAndThenOr)
 	if err != nil {
 		t.Fatalf("LookupLexical after rebuild: %v", err)
 	}
@@ -186,7 +186,7 @@ func TestRebuildIndexesRecoversDroppedTables(t *testing.T) {
 	seedDoc(t, s, "pat_r_a", model.SearchDocument{Text: "zephyr quark"})
 	seedDoc(t, s, "pat_r_b", model.SearchDocument{Text: "zephyr"})
 	seedDoc(t, s, "pat_r_c", model.SearchDocument{Text: "quark"})
-	before, _, err := s.LookupLexical(ctx, []string{"zephyr", "quark"}, 5, 0.25)
+	before, _, err := s.LookupLexical(ctx, []string{"zephyr", "quark"}, 5, 0.25, model.LexicalAndThenOr)
 	if err != nil {
 		t.Fatalf("lookup before drop: %v", err)
 	}
@@ -196,7 +196,7 @@ func TestRebuildIndexesRecoversDroppedTables(t *testing.T) {
 			t.Fatalf("drop: %v", err)
 		}
 	}
-	if _, _, err := s.LookupLexical(ctx, []string{"zephyr", "quark"}, 5, 0.25); err == nil {
+	if _, _, err := s.LookupLexical(ctx, []string{"zephyr", "quark"}, 5, 0.25, model.LexicalAndThenOr); err == nil {
 		t.Fatalf("lookup succeeded with dropped FTS tables, want an error")
 	}
 	if err := s.CheckIntegrity(ctx); err == nil {
@@ -209,7 +209,7 @@ func TestRebuildIndexesRecoversDroppedTables(t *testing.T) {
 	if err := s.CheckIntegrity(ctx); err != nil {
 		t.Fatalf("CheckIntegrity after rebuild: %v", err)
 	}
-	after, _, err := s.LookupLexical(ctx, []string{"zephyr", "quark"}, 5, 0.25)
+	after, _, err := s.LookupLexical(ctx, []string{"zephyr", "quark"}, 5, 0.25, model.LexicalAndThenOr)
 	if err != nil {
 		t.Fatalf("lookup after rebuild: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestCheckIntegrityDetectsDriftAndRebuildRepairs(t *testing.T) {
 		t.Fatalf("CheckIntegrity after rebuild: %v", err)
 	}
 	// Two terms are used because one term in a three-card corpus is pruned by the DF ratio.
-	got, _, err := s.LookupLexical(ctx, []string{"orphan", "alpha"}, 5, 0.25)
+	got, _, err := s.LookupLexical(ctx, []string{"orphan", "alpha"}, 5, 0.25, model.LexicalAndThenOr)
 	if err != nil {
 		t.Fatalf("LookupLexical: %v", err)
 	}

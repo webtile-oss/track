@@ -36,7 +36,7 @@ func TestConcurrentReadersWriterAndCheckpoints(t *testing.T) {
 	for r := range readers {
 		wg.Go(func() {
 			for i := range readOps {
-				if _, _, err := s.LookupLexical(ctx, []string{"alpha", fmt.Sprintf("word%03d", (i+r)%seeded)}, 3, 0.25); err != nil {
+				if _, _, err := s.LookupLexical(ctx, []string{"alpha", fmt.Sprintf("word%03d", (i+r)%seeded)}, 3, 0.25, model.LexicalAndThenOr); err != nil {
 					report("lexical", err)
 				}
 				if _, err := s.LookupExact(ctx, fmt.Sprintf("app-pat_seed_%03d", i%seeded), "", model.SignatureAlgoVersion, 3); err != nil {

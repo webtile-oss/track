@@ -181,14 +181,14 @@ func (a analysis) identities(sig []string) (app, all []string) {
 	return app, all
 }
 
-// identityless reports whether the only identity of the failure is a bare exit status line: no test, frame,
-// diagnostic, or other signature line distinguishes it from any other failing command.
+// identityless reports whether the failure has nothing that tells it apart from any other failing command: no test,
+// frame, or diagnostic, and no signature line beyond bare exit status trailers and timestamped log framing.
 func (a analysis) identityless(sig []string) bool {
 	if len(a.tests) > 0 || len(a.frames) > 0 || len(a.diags) > 0 || len(sig) == 0 {
 		return false
 	}
 	for _, line := range sig {
-		if !isGenericExitLine(line) {
+		if !isGenericExitLine(line) && !isLogFraming(line) {
 			return false
 		}
 	}

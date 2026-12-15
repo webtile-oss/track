@@ -281,7 +281,7 @@ func TestSupersedeCardRemovesFromRecall(t *testing.T) {
 		t.Fatalf("superseded card still matched exactly: %v", idsOf(exact))
 	}
 	// Two terms: a single term in a two-card corpus is pruned by the DF ratio, which is not under test here.
-	lexical, _, err := s.LookupLexical(ctx, []string{"zephyr", "fix"}, 5, 0.25)
+	lexical, _, err := s.LookupLexical(ctx, []string{"zephyr", "fix"}, 5, 0.25, model.LexicalAndThenOr)
 	if err != nil {
 		t.Fatalf("LookupLexical: %v", err)
 	}

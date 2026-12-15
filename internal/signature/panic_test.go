@@ -155,3 +155,40 @@ func TestExtractGoPanicWithoutRepoRootUsesLastTwoSegments(t *testing.T) {
 		t.Fatalf("Files = %v, want a masked form of internal/app/parse.go", got.Files)
 	}
 }
+
+// homebrewGoPanic renders a panic raised inside the Go standard library, with the library frame printed from goRoot.
+func homebrewGoPanic(root, goRoot string) string {
+	return fmt.Sprintf(`panic: regexp: Compile("[unclosed"): error parsing regexp: missing closing ]: `+"`[unclosed`"+`
+
+goroutine 1 [running]:
+regexp.MustCompile({0x4b2f20, 0x9})
+	%s/src/regexp/regexp.go:312 +0xb0
+example.com/hbleak.TriggerPanic(...)
+	%s/main.go:4
+main.main()
+	%s/main.go:5 +0x1d
+exit status 2
+`, goRoot, root, root)
+}
+
+func TestHomebrewGoStandardLibraryFramesAreSkippedLikeTheLinuxOnes(t *testing.T) {
+	t.Parallel()
+	linux := Extract(Input{RawOutput: homebrewGoPanic(testRepo, "/usr/local/go"), RepoRoot: testRepo})
+	for _, goRoot := range []string{
+		"/opt/homebrew/Cellar/go/1.27.2/libexec",
+		"/usr/local/Cellar/go/1.27.2/libexec",
+		"/home/linuxbrew/.linuxbrew/Homebrew/Cellar/go/1.27.2/libexec",
+		"/somewhere/else/libexec",
+	} {
+		got := Extract(Input{RawOutput: homebrewGoPanic(testRepo, goRoot), RepoRoot: testRepo})
+		if got.FPApp != linux.FPApp {
+			t.Errorf("FPApp with the standard library under %s differs from the /usr/local/go one", goRoot)
+		}
+		if slices.Contains(got.Symbols, "MustCompile") || slices.Contains(got.Files, "regexp/regexp.go") {
+			t.Errorf("standard library frame under %s anchors the card: symbols %v files %v", goRoot, got.Symbols, got.Files)
+		}
+		if !slices.Equal(got.Symbols, []string{"TriggerPanic", "main"}) {
+			t.Errorf("symbols under %s = %v, want [TriggerPanic main]", goRoot, got.Symbols)
+		}
+	}
+}

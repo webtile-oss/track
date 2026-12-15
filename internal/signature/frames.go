@@ -35,6 +35,9 @@ var defaultSkipExactFuncs = []string{"panic", "gopanic", "goexit"}
 // defaultSkipPathParts lists source-path substrings of toolchains, dependency caches, and interpreters.
 var defaultSkipPathParts = []string{
 	"/usr/lib/", "/usr/local/go/", "/usr/share/", "/usr/libexec/", "/go/pkg/mod/", "/pkg/mod/",
+	// Homebrew installs the Go standard library under its Cellar, on Apple silicon and on Intel Macs, and under
+	// libexec/src wherever the Go root is relocated.
+	"/opt/homebrew/Cellar/go/", "/usr/local/Cellar/go/", "/homebrew/Cellar/go/", "/libexec/src/",
 	"/.cargo/registry/", "/.cargo/git/", "/.rustup/", "/rustc/", "/Library/Developer/",
 	"site-packages", "dist-packages", "node_modules/", "node:internal", "<frozen ",
 	"_testmain.go", "/go-build", "/lib/python",

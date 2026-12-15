@@ -117,6 +117,10 @@ type hookPayload struct {
 	files          []string
 	transcriptPath string
 	stepIdx        int
+	// toolUseID names the tool call, which Codex uses to find the call in its rollout.
+	toolUseID string
+	// lookupOnly marks a command result whose exit status is unknown and cannot be recovered.
+	lookupOnly bool
 }
 
 // runHook implements "webtile-track hook". It reads one harness hook event from stdin, asks the backend, and writes
@@ -190,6 +194,11 @@ func runHook(ctx context.Context, args []string, e runEnv) int {
 	// and must stay an edit, whatever an earlier command in the transcript did.
 	if harnessName == "agy" && payload.phase == "post" && isAgyCommandTool(payload.toolName) {
 		payload.enrichAgyCommand()
+	}
+
+	// A Codex Bash result is a plain string with no exit status. Only Bash is read this way.
+	if harnessName == "codex" && payload.phase == "post" && isCodexShellTool(payload.toolName) && !payload.hasExit {
+		payload.enrichCodexCommand()
 	}
 
 	ws := strings.TrimSpace(*workspace)
@@ -287,6 +296,8 @@ func (p hookPayload) request(workspace string) model.HookEventRequest {
 		HasExit:   p.hasExit,
 		Output:    p.output,
 		Files:     p.files,
+		// LookupOnly is set for a Codex result whose exit status could not be recovered.
+		LookupOnly: p.lookupOnly,
 	}
 }
 
@@ -324,6 +335,7 @@ func extractHookPayload(root map[string]any, harness string) hookPayload {
 		command:        commandOf(root, inputs),
 		output:         outputText(response),
 		transcriptPath: firstString(root, "transcriptPath", "transcript_path"),
+		toolUseID:      firstString(root, "tool_use_id", "toolUseId", "tool_call_id", "toolCallId"),
 	}
 	if out := structuredOutput(root); out != "" {
 		p.output = out

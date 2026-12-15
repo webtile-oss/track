@@ -394,6 +394,9 @@ type HookEventRequest struct {
 	HasExit   bool     `json:"has_exit,omitempty"`
 	Output    string   `json:"output,omitempty"`
 	Files     []string `json:"files,omitempty"`
+	// LookupOnly marks a command result whose exit status could not be recovered. It is answered with a read-only
+	// lookup of the output: no episode, pass baseline, or draft is created from it.
+	LookupOnly bool `json:"lookup_only,omitempty"`
 }
 
 // HookEventResponse tells the CLI hook whether to stay silent or emit compact additionalContext.

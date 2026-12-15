@@ -1394,3 +1394,33 @@ func TestExploreLookupStillWidensToAnyTermButObservedFailureDoesNot(t *testing.T
 		t.Fatalf("observed-failure lookup = %+v, want none", observed)
 	}
 }
+
+func TestLookupOnlyResultInjectsOnlyAnExactRecordedFailureAndChangesNothing(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, ws, "pkg/x.go", "package pkg\n")
+	svc := newTestService(t)
+	const failure = "FAIL pkg/x.go:3: want 1 got 0"
+	card := recordCard(t, svc, model.RecordRequest{Workspace: ws, Title: "x returns zero", ErrorOutput: failure, Files: []string{"pkg/x.go"}})
+	for k := 1; k <= 8; k++ {
+		recordCard(t, svc, model.RecordRequest{Workspace: ws, Title: fmt.Sprintf("filler card %d", k), ErrorPattern: fmt.Sprintf("filler_err_xyz_%d", k)})
+	}
+	event := func(output string) model.HookEventRequest {
+		return model.HookEventRequest{Workspace: ws, SessionID: "s1", Phase: "post", ToolName: "Bash", Command: "go test ./pkg", Output: output, LookupOnly: true}
+	}
+
+	hit := runHook(t, svc, event(failure))
+	if hit.Action != "inject_card" || hit.CardID != card.ID {
+		t.Fatalf("lookup-only result of the recorded failure = %q card %q, want inject_card with %s", hit.Action, hit.CardID, card.ID)
+	}
+	for _, output := range []string{"ok  \tpkg\t0.002s", "FAIL pkg/y.go:9: other boom", "all good", ""} {
+		if got := runHook(t, svc, event(output)); got.Action != "silent" {
+			t.Fatalf("lookup-only result %q = %q, want silent", output, got.Action)
+		}
+	}
+	if status := mustStatus(t, svc, ws); status.ActiveEpisodes != 0 {
+		t.Fatalf("active episodes = %d, want 0: a result with no exit status must not open an episode", status.ActiveEpisodes)
+	}
+	if drafts := mustInspect(t, svc, ws, "drafts").Drafts; len(drafts) != 0 {
+		t.Fatalf("drafts = %d, want 0", len(drafts))
+	}
+}

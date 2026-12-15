@@ -27,7 +27,8 @@ const (
 
 // HandleHookEvent serves one normalized PreToolUse or PostToolUse event. A "pre" event with files runs a precheck and
 // records the pre-edit content of open episodes. A "post" event with an exit code is a command: a failure opens an
-// episode and may inject a card, and a pass may save a draft card. A "post" event without an exit code is an edit,
+// episode and may inject a card, and a pass may save a draft card. A "post" event marked lookup-only is a command whose
+// exit code is unknown and is answered by a read-only lookup. Any other "post" event without an exit code is an edit,
 // which is attached to the open episodes of the session. Every other event is silent.
 func (s *Service) HandleHookEvent(ctx context.Context, req model.HookEventRequest) (*model.HookEventResponse, error) {
 	switch req.Phase {
@@ -77,6 +78,8 @@ func (s *Service) hookPost(ctx context.Context, req model.HookEventRequest) (*mo
 		return s.hookFailure(ctx, req)
 	case req.HasExit:
 		return s.hookPass(ctx, req)
+	case req.LookupOnly:
+		return s.hookKnownFailure(ctx, req)
 	case len(req.Files) > 0:
 		return s.hookEdit(ctx, req)
 	default:
@@ -118,6 +121,43 @@ func (s *Service) hookFailure(ctx context.Context, req model.HookEventRequest) (
 	if !injectable(top, sig.FPApp) {
 		return silentResponse(), nil
 	}
+	return &model.HookEventResponse{
+		Action:  actionInjectCard,
+		CardID:  top.Card.ID,
+		Message: safety.FormatUntrustedCard(top),
+		Cards:   []model.RetrievedCard{top},
+	}, nil
+}
+
+// hookKnownFailure answers a command result whose exit status is unknown. It changes nothing: it opens no episode and
+// caches no baseline. Without an exit status the output may belong to a passing command, so a card is injected only
+// when the output is exactly a failure that a card records, never for a looser lexical match.
+func (s *Service) hookKnownFailure(ctx context.Context, req model.HookEventRequest) (*model.HookEventResponse, error) {
+	ident, err := repoid.Resolve(ctx, req.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	sig := extractSignature(req.Output, "", ident.Root)
+	if sig.FPApp == "" {
+		return silentResponse(), nil
+	}
+	l, err := s.leaseFor(ctx, ident)
+	if err != nil {
+		return nil, err
+	}
+	defer l.release()
+	exact, err := l.st.LookupExact(ctx, sig.FPApp, "", sig.AlgoVersion, s.cfg.MaxLookupCards*candidateFactor)
+	if err != nil {
+		return nil, err
+	}
+	cards, err := s.rankCandidates(ctx, l, scoredCandidates(exact), false, s.cfg.MaxLookupCards, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(cards) == 0 || !injectable(cards[0], sig.FPApp) {
+		return silentResponse(), nil
+	}
+	top := cards[0]
 	return &model.HookEventResponse{
 		Action:  actionInjectCard,
 		CardID:  top.Card.ID,

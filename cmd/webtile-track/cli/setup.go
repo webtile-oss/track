@@ -19,10 +19,11 @@ func runSetup(ctx context.Context, args []string, e runEnv) int {
 	yes := fs.Bool("yes", false, "apply planned changes without prompting")
 	dryRun := fs.Bool("dry-run", false, "preview planned commands and file changes without applying them")
 	undo := fs.Bool("undo", false, "remove the MCP server, managed SKILL.md files, managed hooks, and the update-check setting")
-	harness := fs.String("harness", "", "comma-separated harnesses to target (claude,codex,grok,cursor,pi,opencode; empty selects all)")
+	harness := fs.String("harness", "", "comma-separated harnesses to target (claude,agy,codex,grok,cursor,pi,opencode,all; empty selects all)")
 	hooks := fs.String("hooks", "", "wire the silent PreToolUse and PostToolUse hooks: on or off (empty asks, or leaves them unwired with --yes)")
 	skill := fs.String("skill", setup.SkillScopeUser, "where to manage SKILL.md: user, project, or off")
 	updateCheck := fs.String("update-check", "", "set the daily release check preference: on or off (empty leaves it unchanged)")
+	piExposure := fs.String("pi-exposure", "", "Pi MCP exposure mode: codemode, deferred, direct, or hidden (empty uses Pi default)")
 	allowRoot := fs.Bool("allow-root", false, "permit running setup as root")
 	if code, done := parseFlags(fs, args); done {
 		return code
@@ -50,5 +51,6 @@ func runSetup(ctx context.Context, args []string, e runEnv) int {
 		UpdateCheck: updateMode,
 		Hooks:       hooksMode,
 		Skill:       strings.ToLower(strings.TrimSpace(*skill)),
+		PiExposure:  strings.ToLower(strings.TrimSpace(*piExposure)),
 	}, setupEnvFactory(), e.stdout, e.stderr)
 }

@@ -3,14 +3,18 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/webtile-oss/track/internal/brand"
 	"github.com/webtile-oss/track/internal/config"
@@ -20,16 +24,19 @@ import (
 
 // Hook limits: the stdin read cap, the additionalContext line cap, and the file cap per event.
 const (
-	hookMaxStdinBytes = 1 << 20
-	hookMaxLines      = 20
-	hookMaxFiles      = 32
+	hookMaxStdinBytes      = 1 << 20
+	hookMaxLines           = 20
+	hookMaxFiles           = 32
+	agyPendingTTL          = 5 * time.Minute
+	agyTranscriptTailBytes = 128 << 10
+	agyTranscriptOutputCap = 16 << 10
 )
 
 // hookHarnesses lists the --harness values hook accepts.
-var hookHarnesses = []string{"claude", "codex", "pi", "opencode", "generic"}
+var hookHarnesses = []string{"claude", "agy", "codex", "pi", "opencode", "generic"}
 
 // hookPathKeys are the input fields that name a file a tool reads or edits.
-var hookPathKeys = []string{"file_path", "filePath", "path", "file", "notebook_path", "target_file", "filename"}
+var hookPathKeys = []string{"file_path", "filePath", "FilePath", "path", "Path", "file", "notebook_path", "target_file", "targetFile", "TargetFile", "AbsolutePath", "filename"}
 
 // hookPatchHeaders are the apply_patch lines that name the files a patch touches.
 var hookPatchHeaders = []string{"*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "}
@@ -38,7 +45,27 @@ var hookPatchHeaders = []string{"*** Add File: ", "*** Update File: ", "*** Dele
 var hookExitKeys = []string{"exit_code", "exitCode", "exit_status", "exitStatus", "exit"}
 
 // hookCommandKeys are the fields that carry a shell command or apply_patch text.
-var hookCommandKeys = []string{"command", "cmd", "input"}
+var hookCommandKeys = []string{"command", "Command", "CommandLine", "commandLine", "cmd", "input"}
+
+// agyPreToolOutput matches Antigravity PreToolUse hook stdout. Decision is always "allow" so
+// advisory memory hooks never block a tool call.
+type agyPreToolOutput struct {
+	Decision string `json:"decision"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// agyPreInvocationEnvelope matches Antigravity PreInvocation hook stdout.
+type agyPreInvocationEnvelope struct {
+	InjectSteps []agyInjectStep `json:"injectSteps"`
+}
+
+type agyInjectStep struct {
+	SystemMessage agySystemMessage `json:"systemMessage"`
+}
+
+type agySystemMessage struct {
+	SystemMessage string `json:"systemMessage"`
+}
 
 // hookOutputEnvelope matches the Claude Code and Codex hook output that carries additionalContext. It never sets a
 // decision field, so the hook cannot block a tool call.
@@ -60,15 +87,17 @@ type additionalContextEnvelope struct {
 // hookPayload is the normalized form of one harness hook event. The extractor accepts the field names of Claude
 // Code, Codex, Pi, and opencode, so one parser serves every --harness value.
 type hookPayload struct {
-	phase     string
-	sessionID string
-	workspace string
-	toolName  string
-	command   string
-	exitCode  int
-	hasExit   bool
-	output    string
-	files     []string
+	phase          string
+	sessionID      string
+	workspace      string
+	toolName       string
+	command        string
+	exitCode       int
+	hasExit        bool
+	output         string
+	files          []string
+	transcriptPath string
+	stepIdx        int
 }
 
 // runHook implements "webtile-track hook". It reads one harness hook event from stdin, asks the backend, and writes
@@ -76,8 +105,8 @@ type hookPayload struct {
 // and only additionalContext reaches stdout.
 func runHook(ctx context.Context, args []string, e runEnv) int {
 	fs := newFlagSet("hook", "hook [flags]", e.stderr)
-	harness := fs.String("harness", "claude", "output format: claude, codex, pi, opencode, or generic")
-	phase := fs.String("phase", "", "pre or post; empty reads the phase from the payload and defaults to post")
+	harness := fs.String("harness", "claude", "output format: claude, agy, codex, pi, opencode, or generic")
+	phase := fs.String("phase", "", "pre, post, or pre-invoke; empty reads the phase from the payload and defaults to post")
 	workspace := fs.String("workspace", "", "repository directory (overrides the payload's cwd)")
 	cf := bindConnectFlags(fs, true)
 	if code, done := parseFlags(fs, args); done {
@@ -90,26 +119,65 @@ func runHook(ctx context.Context, args []string, e runEnv) int {
 
 	harnessName := strings.ToLower(strings.TrimSpace(*harness))
 	if !slices.Contains(hookHarnesses, harnessName) {
-		return hookDiagnostic(e.stderr, fmt.Errorf("--harness must be claude, codex, pi, opencode, or generic, got %q", *harness))
+		return hookDiagnostic(e.stderr, fmt.Errorf("--harness must be claude, agy, codex, pi, opencode, or generic, got %q", *harness))
 	}
-	phaseName := strings.ToLower(strings.TrimSpace(*phase))
-	if phaseName != "" && phaseName != "pre" && phaseName != "post" {
-		return hookDiagnostic(e.stderr, fmt.Errorf("--phase must be pre or post, got %q", *phase))
+	phaseName := normalizeHookPhase(*phase)
+	if strings.TrimSpace(*phase) != "" && phaseName == "" {
+		return hookDiagnostic(e.stderr, fmt.Errorf("--phase must be pre, post, or pre-invoke, got %q", *phase))
 	}
 
 	raw, err := readHookInput(e.stdin)
 	if err != nil {
+		if harnessName == "agy" {
+			writeAgyEmptyFallback(e.stdout, phaseName)
+		}
 		return exitOK
 	}
-	payload, ok := parseHookPayload(raw)
-	if !ok {
+	payload, decoded, ok := decodeHookPayload(raw)
+	effectivePhase := phaseName
+	if effectivePhase == "" {
+		effectivePhase = payload.phase
+	}
+	if effectivePhase == "" {
+		effectivePhase = "post"
+	}
+
+	// Fast-path Antigravity PreInvocation: drain staged pattern cards without touching SQLite or the daemon.
+	if effectivePhase == "pre-invoke" {
+		if harnessName == "agy" {
+			if msg := drainAgyPending(e.getenv, payload.sessionID); msg != "" {
+				_ = writeCompactJSON(e.stdout, agyPreInvocationEnvelope{
+					InjectSteps: []agyInjectStep{{
+						SystemMessage: agySystemMessage{SystemMessage: msg},
+					}},
+				})
+				return exitOK
+			}
+			_, _ = fmt.Fprintln(e.stdout, "{}")
+		}
 		return exitOK
 	}
-	if phaseName != "" {
-		payload.phase = phaseName
+
+	if !decoded || !ok {
+		if harnessName == "agy" {
+			writeAgyEmptyFallback(e.stdout, effectivePhase)
+		}
+		return exitOK
 	}
-	if payload.phase == "" {
-		payload.phase = "post"
+	payload.phase = effectivePhase
+
+	// On Antigravity PostToolUse, stdout/stderr of run_command is written to transcriptPath rather than stdin;
+	// enrich payload from the matching GENERIC transcript step so Track sees real failure output and exit codes.
+	if harnessName == "agy" && payload.phase == "post" && payload.transcriptPath != "" &&
+		(payload.output == "" || isTrivialExitStatus(payload.output)) {
+		if tOut, tCode, found := readAgyTranscriptCommandOutput(payload.transcriptPath, payload.stepIdx); found {
+			if tOut != "" {
+				payload.output = tOut
+			}
+			if !payload.hasExit || tCode != 0 {
+				payload.exitCode, payload.hasExit = tCode, true
+			}
+		}
 	}
 
 	ws := strings.TrimSpace(*workspace)
@@ -118,11 +186,17 @@ func runHook(ctx context.Context, args []string, e runEnv) int {
 	}
 	ws, err = resolveWorkspace(ws)
 	if err != nil {
+		if harnessName == "agy" {
+			writeAgyEmptyFallback(e.stdout, payload.phase)
+		}
 		return hookDiagnostic(e.stderr, err)
 	}
 
 	cfg, err := config.FromEnv(e.getenv)
 	if err != nil {
+		if harnessName == "agy" {
+			writeAgyEmptyFallback(e.stdout, payload.phase)
+		}
 		return hookDiagnostic(e.stderr, err)
 	}
 	cfg.LogLevel = "error"
@@ -131,15 +205,21 @@ func runHook(ctx context.Context, args []string, e runEnv) int {
 	defer cancel()
 	b, done, err := connectBackend(hookCtx, cf.resolve(fs, e.getenv), cfg, e)
 	if err != nil {
+		if harnessName == "agy" {
+			writeAgyEmptyFallback(e.stdout, payload.phase)
+		}
 		return exitOK
 	}
 	defer func() { _ = done() }()
 
 	resp, err := b.HandleHookEvent(hookCtx, payload.request(ws))
 	if err != nil {
+		if harnessName == "agy" {
+			writeAgyEmptyFallback(e.stdout, payload.phase)
+		}
 		return exitOK
 	}
-	_ = writeHookResponse(e.stdout, harnessName, payload.phase, resp)
+	_ = writeHookResponse(e.stdout, e.getenv, harnessName, payload.phase, payload.sessionID, resp)
 	return exitOK
 }
 
@@ -163,19 +243,19 @@ func readHookInput(r io.Reader) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(r, hookMaxStdinBytes))
 }
 
-// parseHookPayload decodes raw as one JSON object and extracts the hook fields. ok is false when the input is empty,
-// malformed, not an object, or carries no event information.
-func parseHookPayload(raw []byte) (hookPayload, bool) {
+// decodeHookPayload decodes raw as one JSON object, distinguishing a valid JSON object (decoded=true) from
+// whether it has tool/file signal (hasSignal=true). PreInvocation payloads are valid objects without tool signal.
+func decodeHookPayload(raw []byte) (hookPayload, bool, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return hookPayload{}, false
+		return hookPayload{}, false, false
 	}
 	root, ok := decodeObjectBytes(trimmed)
 	if !ok {
-		return hookPayload{}, false
+		return hookPayload{}, false, false
 	}
 	p := extractHookPayload(root)
-	return p, p.hasSignal()
+	return p, true, p.hasSignal()
 }
 
 // hasSignal reports whether the payload carries anything worth sending to the backend.
@@ -202,24 +282,62 @@ func (p hookPayload) request(workspace string) model.HookEventRequest {
 // over one at the top level. A Pi tool result that reports isError with no status is recorded as exit 1.
 func extractHookPayload(root map[string]any) hookPayload {
 	inputs := inputObjects(root, "tool_input", "toolInput", "input", "args", "arguments")
+	toolName := firstString(root, "tool_name", "toolName", "tool")
+	if tc, ok := root["toolCall"].(map[string]any); ok {
+		if toolName == "" {
+			toolName = firstString(tc, "name", "toolName")
+		}
+		inputs = append(inputs, inputObjects(tc, "args", "arguments", "input")...)
+	}
 	response := firstValue(root, "tool_response", "toolResponse", "tool_output", "toolOutput", "output", "result", "response", "content")
+	workspace := firstString(root, "cwd", "workspace", "working_directory", "workingDirectory", "directory", "project_dir", "projectDir")
+	if workspace == "" {
+		if wsPaths, ok := root["workspacePaths"].([]any); ok {
+			for _, item := range wsPaths {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					workspace = strings.TrimSpace(s)
+					break
+				}
+			}
+		}
+	}
 	p := hookPayload{
-		phase:     hookPhaseOf(root),
-		sessionID: firstString(root, "session_id", "sessionId", "sessionID"),
-		workspace: firstString(root, "cwd", "workspace", "working_directory", "workingDirectory", "directory", "project_dir", "projectDir"),
-		toolName:  firstString(root, "tool_name", "toolName", "tool"),
-		command:   commandOf(root, inputs),
-		output:    outputText(response),
+		phase:          hookPhaseOf(root),
+		sessionID:      firstString(root, "session_id", "sessionId", "sessionID", "conversationId", "conversation_id"),
+		workspace:      workspace,
+		toolName:       toolName,
+		command:        commandOf(root, inputs),
+		output:         outputText(response),
+		transcriptPath: firstString(root, "transcriptPath", "transcript_path"),
+	}
+	if idx, ok := intValue(firstValue(root, "stepIdx", "step_index", "stepIndex")); ok && idx > 0 {
+		p.stepIdx = idx
 	}
 	if code, ok := exitCodeOf(response); ok {
 		p.exitCode, p.hasExit = code, true
 	} else if code, ok := exitCodeOf(root); ok {
 		p.exitCode, p.hasExit = code, true
+	} else if errMsg := firstString(root, "error"); errMsg != "" {
+		p.exitCode, p.hasExit = parseExitStatusString(errMsg), true
+		if p.output == "" {
+			p.output = errMsg
+		}
 	} else if toolFailed(root) || toolFailed(response) {
 		p.exitCode, p.hasExit = 1, true
 	}
 	p.files = filesOf(root, inputs, p.command)
 	return p
+}
+
+var exitStatusPattern = regexp.MustCompile(`exit status (\d+)`)
+
+func parseExitStatusString(errMsg string) int {
+	if m := exitStatusPattern.FindStringSubmatch(errMsg); m != nil {
+		if n, err := strconv.Atoi(m[1]); err == nil && n != 0 {
+			return n
+		}
+	}
+	return 1
 }
 
 // hookPhaseOf returns the normalized pre or post phase named by the payload, or "" when none is named.
@@ -234,13 +352,15 @@ func hookPhaseOf(root map[string]any) string {
 	return ""
 }
 
-// normalizeHookPhase maps harness event names onto "pre", "post", or "" when the name is unknown.
+// normalizeHookPhase maps harness event names onto "pre", "post", "pre-invoke", or "" when the name is unknown.
 func normalizeHookPhase(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "pre", "pretooluse", "pre_tool_use", "before", "tool.execute.before", "tool_call":
 		return "pre"
 	case "post", "posttooluse", "post_tool_use", "after", "tool.execute.after", "tool_result":
 		return "post"
+	case "pre-invoke", "preinvoke", "preinvocation", "pre_invocation":
+		return "pre-invoke"
 	default:
 		return ""
 	}
@@ -489,10 +609,32 @@ func toolFailed(v any) bool {
 	return ok && m["isError"] == true
 }
 
+// writeAgyEmptyFallback emits a valid no-op Antigravity hook JSON response for phase.
+func writeAgyEmptyFallback(w io.Writer, phase string) {
+	if phase == "pre" {
+		_, _ = fmt.Fprintln(w, `{"decision":"allow"}`)
+		return
+	}
+	_, _ = fmt.Fprintln(w, "{}")
+}
+
 // writeHookResponse writes the additionalContext for resp in the output format of harness. Silent actions and empty
-// responses write nothing, so a miss produces zero bytes.
-func writeHookResponse(w io.Writer, harness, phase string, resp *model.HookEventResponse) error {
+// responses write nothing, so a miss produces zero bytes (except Antigravity, whose hook contract expects a JSON
+// object on stdout and delivers advisory cards on the next PreInvocation via injectSteps).
+func writeHookResponse(w io.Writer, getenv func(string) string, harness, phase, sessionID string, resp *model.HookEventResponse) error {
 	text := hookContext(resp)
+	if harness == "agy" {
+		if text != "" && sessionID != "" {
+			_ = stageAgyPending(getenv, sessionID, text)
+		}
+		if phase == "pre" {
+			return writeCompactJSON(w, agyPreToolOutput{Decision: "allow", Reason: text})
+		}
+		// Antigravity PostToolUse supports only {} or overwriteResult (which replaces the tool's output);
+		// emit {} here and deliver the staged card via PreInvocation injectSteps.
+		_, err := fmt.Fprintln(w, "{}")
+		return err
+	}
 	if text == "" {
 		return nil
 	}
@@ -508,6 +650,190 @@ func writeHookResponse(w io.Writer, harness, phase string, resp *model.HookEvent
 			AdditionalContext: text,
 		}})
 	}
+}
+
+var agyCommandExitPattern = regexp.MustCompile(`Command exited with code (\d+)\.`)
+
+func isTrivialExitStatus(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	return trimmed == "" || exitStatusPattern.MatchString(trimmed) && len(trimmed) < 40
+}
+
+// readAgyTranscriptCommandOutput reads the tail of Antigravity's JSONL transcript to recover the exit code
+// and stdout/stderr text of the matching GENERIC run_command step (which PostToolUse stdin omits).
+func readAgyTranscriptCommandOutput(path string, stepIdx int) (string, int, bool) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", 0, false
+	}
+	f, err := os.Open(path) //nolint:gosec // G304: transcriptPath is provided by the local Antigravity harness.
+	if err != nil {
+		return "", 0, false
+	}
+	defer func() { _ = f.Close() }()
+
+	start := int64(0)
+	if info.Size() > agyTranscriptTailBytes {
+		start = info.Size() - agyTranscriptTailBytes
+	}
+	if start > 0 {
+		if _, err := f.Seek(start, io.SeekStart); err != nil {
+			return "", 0, false
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, agyTranscriptTailBytes+1))
+	if err != nil || len(data) == 0 {
+		return "", 0, false
+	}
+	lines := bytes.Split(data, []byte("\n"))
+	firstIdx := 0
+	if start > 0 && len(lines) > 1 {
+		// Drop partial leading line after tail seek.
+		firstIdx = 1
+	}
+	var fallbackOut string
+	var fallbackCode int
+	hasFallback := false
+
+	for i := len(lines) - 1; i >= firstIdx; i-- {
+		line := bytes.TrimSpace(lines[i])
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var rec struct {
+			StepIndex int    `json:"step_index"`
+			Type      string `json:"type"`
+			Content   string `json:"content"`
+		}
+		if err := json.Unmarshal(line, &rec); err != nil {
+			continue
+		}
+		if rec.Type != "GENERIC" || rec.Content == "" {
+			continue
+		}
+		m := agyCommandExitPattern.FindStringSubmatch(rec.Content)
+		if m == nil {
+			continue
+		}
+		code, err := strconv.Atoi(m[1])
+		if err != nil {
+			continue
+		}
+		out := extractAgyCommandBody(rec.Content)
+		if stepIdx > 0 && rec.StepIndex == stepIdx {
+			return out, code, true
+		}
+		if !hasFallback {
+			fallbackOut, fallbackCode, hasFallback = out, code, true
+			if stepIdx <= 0 {
+				return fallbackOut, fallbackCode, true
+			}
+		}
+	}
+	return fallbackOut, fallbackCode, hasFallback
+}
+
+func extractAgyCommandBody(content string) string {
+	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	if _, after, ok := strings.Cut(normalized, "Command output:\n"); ok {
+		normalized = after
+	}
+	normalized = strings.TrimSpace(normalized)
+	if len(normalized) > agyTranscriptOutputCap {
+		half := agyTranscriptOutputCap / 2
+		normalized = normalized[:half] + "\n...\n" + normalized[len(normalized)-half:]
+	}
+	return normalized
+}
+
+func agyPendingPath(getenv func(string) string, conversationID string) (string, bool) {
+	id := strings.TrimSpace(conversationID)
+	if id == "" {
+		return "", false
+	}
+	base := ""
+	if getenv != nil {
+		base = strings.TrimSpace(getenv("XDG_RUNTIME_DIR"))
+		if base == "" {
+			base = strings.TrimSpace(getenv("XDG_CACHE_HOME"))
+		}
+	}
+	if base == "" {
+		if dir, err := os.UserCacheDir(); err == nil {
+			base = dir
+		}
+	}
+	if base == "" {
+		return "", false
+	}
+	sum := sha256.Sum256([]byte(id))
+	name := hex.EncodeToString(sum[:16]) + ".txt"
+	return filepath.Join(base, "webtile", "track", "agy-pending", name), true
+}
+
+func stageAgyPending(getenv func(string) string, conversationID, msg string) error {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return nil
+	}
+	path, ok := agyPendingPath(getenv, conversationID)
+	if !ok {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	combined := msg
+	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && time.Since(info.ModTime()) <= agyPendingTTL {
+		if prevBytes, err := os.ReadFile(path); err == nil { //nolint:gosec // G304: path is under user runtime/cache dir.
+			prev := strings.TrimSpace(string(prevBytes))
+			if prev != "" && !strings.Contains(prev, msg) {
+				combined = prev + "\n" + msg
+			}
+		}
+	}
+	tmp, err := os.CreateTemp(dir, ".pending-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.WriteString(combined); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func drainAgyPending(getenv func(string) string, conversationID string) string {
+	path, ok := agyPendingPath(getenv, conversationID)
+	if !ok {
+		return ""
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	data, readErr := os.ReadFile(path) //nolint:gosec // G304: path is under user runtime/cache dir.
+	_ = os.Remove(path)
+	if readErr != nil || time.Since(info.ModTime()) > agyPendingTTL {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
 
 // hookEventName returns the harness event name that matches phase.

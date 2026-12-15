@@ -100,20 +100,20 @@ func enumProp(description string, values ...string) map[string]any {
 
 // workspaceProp describes the optional workspace selector shared by every tool.
 func workspaceProp() map[string]any {
-	return textProp("Repository or workspace root. Optional; defaults to the repository containing the server's working directory.", maxWorkspaceRunes)
+	return textProp("Absolute repo root (optional; defaults to server CWD).", maxWorkspaceRunes)
 }
 
 // lookupInputSchema is the strict JSON Schema for the lookup tool.
 func lookupInputSchema() json.RawMessage {
 	return objectSchema(map[string]any{
 		"workspace":     workspaceProp(),
-		"error_output":  textProp("Raw failing command output or error text. Masked and fingerprinted server-side.", maxErrorOutputRunes),
-		"query":         textProp("Free-text symptom description when no error output is available.", maxSymptomRunes),
-		"diag_code":     textProp("Structured compiler, linter, or SARIF diagnostic code such as TS6305 or E0382.", maxIdentifierRunes),
-		"files":         listProp("Repository-relative file paths the failure touches.", maxLookupFiles, maxPathRunes),
-		"symbols":       listProp("Function, type, or method names the failure touches.", maxLookupSymbols, maxSymbolRunes),
-		"include_stale": boolProp("Include cards whose anchored code has changed since their fix commit."),
-		"limit":         limitProp("Maximum cards returned. Omit for the server default.", maxLookupLimit),
+		"error_output":  textProp("Raw failing error output.", maxErrorOutputRunes),
+		"query":         textProp("Symptom text (no 'kind' field).", maxSymptomRunes),
+		"diag_code":     textProp("Compiler/linter code (e.g. TS6305, E0382).", maxIdentifierRunes),
+		"files":         listProp("Repo-relative file paths.", maxLookupFiles, maxPathRunes),
+		"symbols":       listProp("Function/type/method names.", maxLookupSymbols, maxSymbolRunes),
+		"include_stale": boolProp("Include stale cards."),
+		"limit":         limitProp("Max cards.", maxLookupLimit),
 	})
 }
 
@@ -121,23 +121,23 @@ func lookupInputSchema() json.RawMessage {
 func recordInputSchema() json.RawMessage {
 	return objectSchema(map[string]any{
 		"workspace":       workspaceProp(),
-		"title":           requiredTextProp("Concise identifier for the solved bug, at most 120 characters.", maxTitleRunes),
-		"error_pattern":   textProp("Masked canonical error line, at most 400 characters.", maxErrorPatternRunes),
-		"error_output":    textProp("Raw failing output the fingerprint is derived from.", maxErrorOutputRunes),
-		"diag_code":       textProp("Structured diagnostic code when the failure has one.", maxIdentifierRunes),
-		"category":        textProp("Fix-template category such as nil_check_added or build_order.", maxIdentifierRunes),
-		"files":           listProp("Repository-relative files anchoring the fix, at most 12.", maxRecordFiles, maxPathRunes),
-		"symbols":         listProp("Function, type, or method names anchoring the fix, at most 16.", maxRecordSymbols, maxSymbolRunes),
-		"root_cause":      textProp("Causal explanation of the bug, at most 600 characters.", maxRootCauseRunes),
-		"dead_ends":       listProp("Hypotheses or edits that were tried and ruled out, at most 6 entries of 200 characters.", maxDeadEnds, maxDeadEndRunes),
-		"fix_pattern":     textProp("Generalized fix recipe, at most 800 characters.", maxFixPatternRunes),
-		"verify_repro":    textProp("Advisory reproduction command. Never executed by the server.", maxVerifyRunes),
-		"verify_confirm":  textProp("Advisory fix-verification command. Never executed by the server.", maxVerifyRunes),
-		"blast_radius":    listProp("Coupled files, test files, or side-effect warnings, at most 8 entries of 200 characters.", maxBlastRadius, maxBlastRadiusRunes),
-		"fix_commit":      textProp("Git commit SHA that fixed the bug, when known.", maxIdentifierRunes),
-		"inducing_commit": textProp("Explicit commit that introduced the bug (Fixes: or regression-from reference), when known.", maxIdentifierRunes),
-		"patch_id":        textProp("git patch-id --stable value used for deduplication across rebases.", maxIdentifierRunes),
-		"supersedes":      textProp("Identifier of an outdated Pattern Card this card replaces.", maxIdentifierRunes),
+		"title":           requiredTextProp("Short bug title.", maxTitleRunes),
+		"error_pattern":   textProp("Canonical masked error line.", maxErrorPatternRunes),
+		"error_output":    textProp("Raw failing output for fingerprinting.", maxErrorOutputRunes),
+		"diag_code":       textProp("Structured diagnostic code.", maxIdentifierRunes),
+		"category":        textProp("Fix category (e.g. nil_check_added).", maxIdentifierRunes),
+		"files":           listProp("Repo-relative anchored files.", maxRecordFiles, maxPathRunes),
+		"symbols":         listProp("Anchored symbol names.", maxRecordSymbols, maxSymbolRunes),
+		"root_cause":      textProp("Causal explanation.", maxRootCauseRunes),
+		"dead_ends":       listProp("Ruled-out hypotheses/edits.", maxDeadEnds, maxDeadEndRunes),
+		"fix_pattern":     textProp("Generalized fix recipe.", maxFixPatternRunes),
+		"verify_repro":    textProp("Advisory repro command (never auto-run).", maxVerifyRunes),
+		"verify_confirm":  textProp("Advisory verify command (never auto-run).", maxVerifyRunes),
+		"blast_radius":    listProp("Coupled files or side-effect warnings.", maxBlastRadius, maxBlastRadiusRunes),
+		"fix_commit":      textProp("Fix commit SHA.", maxIdentifierRunes),
+		"inducing_commit": textProp("Bug-introducing commit SHA.", maxIdentifierRunes),
+		"patch_id":        textProp("git patch-id --stable value.", maxIdentifierRunes),
+		"supersedes":      textProp("Replaced card ID.", maxIdentifierRunes),
 	}, "title")
 }
 
@@ -145,10 +145,10 @@ func recordInputSchema() json.RawMessage {
 func feedbackInputSchema() json.RawMessage {
 	return objectSchema(map[string]any{
 		"workspace": workspaceProp(),
-		"card_id":   requiredTextProp("Identifier of the Pattern Card the outcome applies to.", maxIdentifierRunes),
-		"result":    enumProp("Outcome of applying the card.", outcomeValues...),
-		"run_ref":   textProp("Optional reference to the verification run, such as a CI job or command transcript id.", maxRunRefRunes),
-		"note":      textProp("Optional short note about the outcome.", maxNoteRunes),
+		"card_id":   requiredTextProp("Target Pattern Card ID.", maxIdentifierRunes),
+		"result":    enumProp("Outcome: worked, failed, stale, or did_not_apply.", outcomeValues...),
+		"run_ref":   textProp("Verification run/CI reference.", maxRunRefRunes),
+		"note":      textProp("Short outcome note.", maxNoteRunes),
 	}, "card_id", "result")
 }
 
@@ -156,9 +156,9 @@ func feedbackInputSchema() json.RawMessage {
 func inspectInputSchema() json.RawMessage {
 	return objectSchema(map[string]any{
 		"workspace": workspaceProp(),
-		"id":        textProp("Pattern Card identifier to inspect. Required for mode card.", maxIdentifierRunes),
-		"mode":      enumProp("card returns one card by id, drafts lists unrefined drafts, stats reports store statistics, quarantine lists blocked inputs.", inspectModes...),
-		"limit":     limitProp("Maximum items returned for list modes. Omit for the server default.", maxInspectLimit),
+		"id":        textProp("Card ID (required when mode='card').", maxIdentifierRunes),
+		"mode":      enumProp("card, drafts, stats, or quarantine.", inspectModes...),
+		"limit":     limitProp("Max list items.", maxInspectLimit),
 	})
 }
 
@@ -166,9 +166,9 @@ func inspectInputSchema() json.RawMessage {
 func precheckInputSchema() json.RawMessage {
 	return objectSchema(map[string]any{
 		"workspace":     workspaceProp(),
-		"files":         requiredListProp("Repository-relative files about to be edited.", maxPrecheckFiles, maxPathRunes),
-		"include_stale": boolProp("Include warnings from cards whose anchored code has changed since their fix commit."),
-		"limit":         limitProp("Maximum warnings returned. Omit for the server default.", maxPrecheckLimit),
+		"files":         requiredListProp("Repo-relative files to check before editing.", maxPrecheckFiles, maxPathRunes),
+		"include_stale": boolProp("Include stale warnings."),
+		"limit":         limitProp("Max warnings.", maxPrecheckLimit),
 	}, "files")
 }
 

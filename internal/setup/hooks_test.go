@@ -225,3 +225,54 @@ func TestWriteSkillRemovesOnlyManagedFiles(t *testing.T) {
 		}
 	})
 }
+
+func TestAgyNamedHooksPreserveSiblingsAndIdempotency(t *testing.T) {
+	t.Parallel()
+	doc := mustJSON(t, `{"custom-lint":{"PostToolUse":[{"matcher":"edit_file","hooks":[{"type":"command","command":"/usr/local/bin/user-lint"}]}]}}`)
+	desired, err := jsonHookHarnesses[1].entries("webtile-track")
+	if err != nil {
+		t.Fatalf("entries: %v", err)
+	}
+	added, err := withOwnedNamedHooks(doc, "webtile-track", desired, 10)
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if _, ok := added["custom-lint"]; !ok {
+		t.Fatal("custom-lint was removed")
+	}
+	trackEntry, ok := added["webtile-track"].(map[string]any)
+	if !ok {
+		t.Fatal("webtile-track named hook missing")
+	}
+	preInvokeList, ok := trackEntry["PreInvocation"].([]any)
+	if !ok || len(preInvokeList) != 1 {
+		t.Fatalf("PreInvocation missing or malformed: %#v", trackEntry["PreInvocation"])
+	}
+	preInvokeHandler, ok := preInvokeList[0].(map[string]any)
+	if !ok || preInvokeHandler["type"] != "command" || preInvokeHandler["matcher"] != nil {
+		t.Fatalf("PreInvocation must be a flat handler object (no matcher): %#v", preInvokeList[0])
+	}
+	// Round-trip through JSON encode/decode (with UseNumber) to verify exact idempotency.
+	encoded, err := encodeJSONObject(added)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	reloaded, err := decodeJSONObject(encoded)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	again, err := withOwnedNamedHooks(reloaded, "webtile-track", desired, 10)
+	if err != nil {
+		t.Fatalf("re-add: %v", err)
+	}
+	if !reflect.DeepEqual(reloaded, again) {
+		t.Fatalf("re-applying agy named hooks was not idempotent:\n got %#v\nwant %#v", again, reloaded)
+	}
+	removed, err := withOwnedNamedHooks(reloaded, "webtile-track", nil, 10)
+	if err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if !reflect.DeepEqual(removed, doc) {
+		t.Fatalf("removing agy hooks did not restore original doc:\n got %#v\nwant %#v", removed, doc)
+	}
+}

@@ -68,6 +68,8 @@ type Options struct {
 	Hooks string
 	// Skill selects where SKILL.md is managed: "user" (default when empty), "project", or "off".
 	Skill string
+	// PiExposure optionally selects Pi's MCP exposure mode ("codemode", "deferred", "direct", or "hidden").
+	PiExposure string
 }
 
 // CommandResult holds the captured stdout, stderr, and exit code of one harness CLI invocation.
@@ -385,13 +387,21 @@ type setupStep struct {
 
 // setupRun carries resolved settings for one setup invocation into planning and execution.
 type setupRun struct {
-	env     Env
-	command string
-	dry     bool
-	undo    bool
+	env        Env
+	command    string
+	dry        bool
+	undo       bool
+	piExposure string
 	// isolated is the empty directory every harness command runs in so caller folder config does not affect
 	// global or user checks. Empty on dry runs.
 	isolated string
+}
+
+func (r setupRun) toolAddArgs(tool setupTool) []string {
+	if tool.name == "pi" {
+		return piAddArgsWithExposure(r.command, r.piExposure)
+	}
+	return tool.addArgs(r.command)
 }
 
 // Run executes `webtile-track setup` with opts against env, writing plan and status output to stdout and
@@ -422,7 +432,7 @@ func Run(ctx context.Context, opts Options, env Env, stdout, stderr io.Writer) i
 		return ExitFailure
 	}
 
-	run := setupRun{env: env, command: command, dry: opts.DryRun, undo: opts.Undo}
+	run := setupRun{env: env, command: command, dry: opts.DryRun, undo: opts.Undo, piExposure: strings.ToLower(strings.TrimSpace(opts.PiExposure))}
 	if !opts.DryRun {
 		isolated, mkErr := createSetupFolder(env)
 		if mkErr != nil {
@@ -585,6 +595,11 @@ func validateOptions(opts Options) error {
 	default:
 		return fmt.Errorf("--skill must be user, project or off, got %q", opts.Skill)
 	}
+	switch strings.ToLower(strings.TrimSpace(opts.PiExposure)) {
+	case "", "codemode", "deferred", "direct", "hidden":
+	default:
+		return fmt.Errorf("--pi-exposure must be codemode, deferred, direct, or hidden, got %q", opts.PiExposure)
+	}
 	return nil
 }
 
@@ -614,14 +629,18 @@ func hooksApplicable(tools []setupTool) bool {
 	return false
 }
 
-// selectSetupTools returns the harnesses named by list in setupTools order. Empty selects all.
+// selectSetupTools returns the harnesses named by list in setupTools order. Empty or "all" selects all.
 func selectSetupTools(list string) ([]setupTool, error) {
-	if list == "" {
+	trimmed := strings.TrimSpace(list)
+	if trimmed == "" || strings.EqualFold(trimmed, "all") {
 		return setupTools, nil
 	}
 	wanted := make(map[string]bool)
 	for raw := range strings.SplitSeq(list, ",") {
-		name := strings.TrimSpace(raw)
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "all" {
+			return setupTools, nil
+		}
 		matched := ""
 		for _, tool := range setupTools {
 			if tool.matches(name) {
@@ -630,7 +649,7 @@ func selectSetupTools(list string) ([]setupTool, error) {
 			}
 		}
 		if matched == "" {
-			return nil, fmt.Errorf("unknown harness %q (expected %s)", name, strings.Join(ValidHarnesses(), ", "))
+			return nil, fmt.Errorf("unknown harness %q (expected %s, or all)", name, strings.Join(ValidHarnesses(), ", "))
 		}
 		wanted[matched] = true
 	}
@@ -708,7 +727,7 @@ func (r setupRun) planTool(ctx context.Context, tool setupTool) setupPlan {
 		}
 		if reason != "" {
 			p.state = setupSkipped
-			p.detail = reason + ", or add it by hand with: " + quoteCommand(append([]string{tool.bin}, tool.addArgs(r.command)...))
+			p.detail = reason + ", or add it by hand with: " + quoteCommand(append([]string{tool.bin}, r.toolAddArgs(tool)...))
 			return p
 		}
 	}
@@ -744,7 +763,7 @@ func (r setupRun) planTool(ctx context.Context, tool setupTool) setupPlan {
 	}
 	p.state, p.verb = setupChange, "add"
 	p.detail = scopeNote(found.otherScope)
-	p.steps = []setupStep{r.commandStep(tool, bin, "add", tool.addArgs(r.command))}
+	p.steps = []setupStep{r.commandStep(tool, bin, "add", r.toolAddArgs(tool))}
 	return p
 }
 
@@ -759,7 +778,7 @@ func withNote(detail, note string) string {
 // planDry returns the dry-run plan for an installed CLI harness without running any harness command.
 func (r setupRun) planDry(tool setupTool, bin string) setupPlan {
 	p := setupPlan{label: tool.label, state: setupChange, next: tool.next, verb: "add"}
-	args := tool.addArgs(r.command)
+	args := r.toolAddArgs(tool)
 	if r.undo {
 		if tool.removeArgs == nil {
 			p.state = setupManual

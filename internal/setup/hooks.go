@@ -2,10 +2,12 @@ package setup
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/webtile-oss/track/internal/brand"
@@ -21,12 +23,20 @@ type jsonHookHarness struct {
 	name string
 	// bin is the harness executable, used to tell whether the harness is installed.
 	bin string
+	// envDirVar optionally names an environment variable that overrides the harness config dir.
+	envDirVar string
 	// dir and file locate the settings file under the user's home directory.
 	dir  string
 	file string
+	// namedKey selects Antigravity's named-hook schema (top-level key -> {event: [groups]}) when non-empty.
+	namedKey string
 	// preMatcher and postMatcher filter tool names for the PreToolUse and PostToolUse events.
 	preMatcher  string
 	postMatcher string
+	// preInvokeTimeout adds a flat PreInvocation handler with this timeout when > 0 (Antigravity hooks.json).
+	preInvokeTimeout int
+	// timeout optionally sets handler timeout seconds (used by Antigravity hooks.json).
+	timeout int
 	// note is an extra step the user must take in the harness after setup writes the hooks.
 	note string
 }
@@ -36,10 +46,22 @@ var jsonHookHarnesses = []jsonHookHarness{
 	{
 		name:        "claude",
 		bin:         "claude",
+		envDirVar:   "CLAUDE_CONFIG_DIR",
 		dir:         ".claude",
 		file:        "settings.json",
 		preMatcher:  "Edit|Write|MultiEdit",
 		postMatcher: "Bash|Edit|Write|MultiEdit",
+	},
+	{
+		name:             "agy",
+		bin:              "agy",
+		dir:              filepath.Join(".gemini", "config"),
+		file:             "hooks.json",
+		namedKey:         brand.BinaryName,
+		preMatcher:       "edit_file|write_file",
+		postMatcher:      "run_command|edit_file|write_file",
+		preInvokeTimeout: 5,
+		timeout:          10,
 	},
 	{
 		name:        "codex",
@@ -56,11 +78,13 @@ var jsonHookHarnesses = []jsonHookHarness{
 // wire by hand instead.
 var manualHookHarnesses = []string{"pi", "opencode"}
 
-// hookEntry is one handler that setup manages: a command under one event with a tool-name matcher.
+// hookEntry is one handler that setup manages: a command under one event (grouped with matcher, or flat when flat=true).
 type hookEntry struct {
 	event   string
 	matcher string
 	command string
+	flat    bool
+	timeout int
 }
 
 // harnessSelected reports whether the harness named name is among tools.
@@ -97,12 +121,18 @@ func (r setupRun) planHooks(tools []setupTool, wire bool) []setupPlan {
 // not own are never changed.
 func (r setupRun) planJSONHook(h jsonHookHarness, wire bool) setupPlan {
 	p := setupPlan{label: harnessLabel(h.name) + " hooks"}
-	if r.env.Home == "" {
-		p.state = setupSkipped
-		p.detail = "the home directory is unknown, so " + h.file + " cannot be found"
-		return p
+	dir := ""
+	if h.envDirVar != "" {
+		dir = r.envConfigDir(h.envDirVar)
 	}
-	dir := filepath.Join(r.env.Home, h.dir)
+	if dir == "" {
+		if r.env.Home == "" {
+			p.state = setupSkipped
+			p.detail = "the home directory is unknown, so " + h.file + " cannot be found"
+			return p
+		}
+		dir = filepath.Join(r.env.Home, h.dir)
+	}
 	path := filepath.Join(dir, h.file)
 	if wire {
 		if _, err := r.env.lookPath(h.bin); err != nil && !isDir(dir) {
@@ -122,7 +152,7 @@ func (r setupRun) planJSONHook(h jsonHookHarness, wire bool) setupPlan {
 			return failedPlan(p, err.Error())
 		}
 	}
-	next, err := withOwnedHooks(file.doc, desired)
+	next, err := h.applyOwned(file.doc, desired)
 	if err != nil {
 		return failedPlan(p, err.Error())
 	}
@@ -135,7 +165,7 @@ func (r setupRun) planJSONHook(h jsonHookHarness, wire bool) setupPlan {
 		}
 		return p
 	}
-	removedOnly, err := withOwnedHooks(file.doc, nil)
+	removedOnly, err := h.applyOwned(file.doc, nil)
 	if err != nil {
 		return failedPlan(p, err.Error())
 	}
@@ -158,13 +188,13 @@ func (r setupRun) planJSONHook(h jsonHookHarness, wire bool) setupPlan {
 	if !wire {
 		show = "remove webtile-track hooks from " + path
 	}
-	p.steps = []setupStep{r.jsonHookStep(path, desired, show)}
+	p.steps = []setupStep{r.jsonHookStep(h, path, desired, show)}
 	return p
 }
 
 // jsonHookStep returns the setupStep that replaces the webtile-track handlers in the JSON file at path with
 // desired. An empty desired list removes them. The file is reloaded first so the edit starts from current content.
-func (r setupRun) jsonHookStep(path string, desired []hookEntry, show string) setupStep {
+func (r setupRun) jsonHookStep(h jsonHookHarness, path string, desired []hookEntry, show string) setupStep {
 	now := r.env.now()
 	return setupStep{
 		show: show,
@@ -173,7 +203,7 @@ func (r setupRun) jsonHookStep(path string, desired []hookEntry, show string) se
 			if err != nil {
 				return err
 			}
-			updated, err := withOwnedHooks(current.doc, desired)
+			updated, err := h.applyOwned(current.doc, desired)
 			if err != nil {
 				return err
 			}
@@ -184,7 +214,14 @@ func (r setupRun) jsonHookStep(path string, desired []hookEntry, show string) se
 	}
 }
 
-// entries returns the PreToolUse and PostToolUse handlers that run command for this harness.
+func (h jsonHookHarness) applyOwned(doc map[string]any, desired []hookEntry) (map[string]any, error) {
+	if h.namedKey != "" {
+		return withOwnedNamedHooks(doc, h.namedKey, desired, h.timeout)
+	}
+	return withOwnedHooks(doc, desired)
+}
+
+// entries returns the PreToolUse, PostToolUse, and optional PreInvocation handlers that run command for this harness.
 func (h jsonHookHarness) entries(command string) ([]hookEntry, error) {
 	pre, err := hookCommand(command, h.name, "pre")
 	if err != nil {
@@ -194,10 +231,23 @@ func (h jsonHookHarness) entries(command string) ([]hookEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []hookEntry{
-		{event: "PreToolUse", matcher: h.preMatcher, command: pre},
-		{event: "PostToolUse", matcher: h.postMatcher, command: post},
-	}, nil
+	out := []hookEntry{
+		{event: "PreToolUse", matcher: h.preMatcher, command: pre, timeout: h.timeout},
+		{event: "PostToolUse", matcher: h.postMatcher, command: post, timeout: h.timeout},
+	}
+	if h.preInvokeTimeout > 0 {
+		preInvoke, err := hookCommand(command, h.name, "pre-invoke")
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, hookEntry{
+			event:   "PreInvocation",
+			command: preInvoke,
+			flat:    true,
+			timeout: h.preInvokeTimeout,
+		})
+	}
+	return out, nil
 }
 
 // manualHookPlan prints the hook commands for a harness whose hook settings setup does not write.
@@ -327,6 +377,100 @@ func withOwnedHooks(doc map[string]any, desired []hookEntry) (map[string]any, er
 		out["hooks"] = hooks
 	case anyRemoved:
 		delete(out, "hooks")
+	}
+	return out, nil
+}
+
+// withOwnedNamedHooks updates a top-level named-hook entry (Antigravity hooks.json format:
+// {"<namedKey>": {"PreToolUse": [...], "PostToolUse": [...]}}) while leaving every other top-level
+// named hook untouched.
+func withOwnedNamedHooks(doc map[string]any, namedKey string, desired []hookEntry, timeout int) (map[string]any, error) {
+	out, err := cloneDoc(doc)
+	if err != nil {
+		return nil, err
+	}
+	entry, err := jsonObjectField(out, namedKey)
+	if err != nil {
+		return nil, err
+	}
+	anyRemoved := false
+	for event, raw := range entry {
+		if event == "enabled" {
+			continue
+		}
+		groups, ok := raw.([]any)
+		if !ok {
+			return nil, fmt.Errorf("%s.%s is not a JSON array; setup changed nothing", namedKey, event)
+		}
+		kept := make([]any, 0, len(groups))
+		removed := false
+		for _, item := range groups {
+			if isOwnedHandler(item) {
+				removed = true
+				continue
+			}
+			group, ok := item.(map[string]any)
+			if !ok {
+				kept = append(kept, item)
+				continue
+			}
+			handlers, ok := group["hooks"].([]any)
+			if !ok {
+				kept = append(kept, group)
+				continue
+			}
+			remaining := make([]any, 0, len(handlers))
+			for _, handler := range handlers {
+				if !isOwnedHandler(handler) {
+					remaining = append(remaining, handler)
+				}
+			}
+			if len(remaining) == len(handlers) {
+				kept = append(kept, group)
+				continue
+			}
+			removed = true
+			if len(remaining) == 0 {
+				continue
+			}
+			group["hooks"] = remaining
+			kept = append(kept, group)
+		}
+		if !removed {
+			continue
+		}
+		anyRemoved = true
+		if len(kept) == 0 {
+			delete(entry, event)
+			continue
+		}
+		entry[event] = kept
+	}
+	for _, want := range desired {
+		existing, _ := entry[want.event].([]any)
+		handler := map[string]any{"type": "command", "command": want.command}
+		effTimeout := want.timeout
+		if effTimeout <= 0 {
+			effTimeout = timeout
+		}
+		if effTimeout > 0 {
+			handler["timeout"] = json.Number(strconv.Itoa(effTimeout))
+		}
+		if want.flat {
+			entry[want.event] = append(existing, handler)
+			continue
+		}
+		group := map[string]any{
+			"matcher": want.matcher,
+			"hooks":   []any{handler},
+		}
+		entry[want.event] = append(existing, group)
+	}
+	switch {
+	case len(entry) > 0:
+		out[namedKey] = entry
+	case anyRemoved:
+		delete(out, namedKey)
 	}
 	return out, nil
 }

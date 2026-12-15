@@ -477,3 +477,87 @@ func TestHookOverwritesBackendFrameAttributes(t *testing.T) {
 		t.Fatalf("hook stdout passed through attacker-chosen advisory=false attribute: %s", stdout)
 	}
 }
+
+// TestHookAgyTranscriptEnrichmentAndPreInvocation verifies the full Antigravity Track lifecycle (FLT-018):
+// PostToolUse recovers real command stdout/exit code from transcriptPath, stages the verified card, returns {};
+// PreInvocation drains and injects it via injectSteps without touching the backend.
+func TestHookAgyTranscriptEnrichmentAndPreInvocation(t *testing.T) {
+	ws := t.TempDir()
+	rtDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", rtDir)
+
+	transcriptPath := ws + "/transcript.jsonl"
+	transcriptLines := strings.Join([]string{
+		`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE"}`,
+		`{"step_index":5,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-15T16:41:29Z\nCompleted At: 2026-12-15T16:41:30Z\nCommand exited with code 1.\n\nCommand output:\ninternal/store/db.go:42:5: SQLITE_BUSY: database is locked\r\nFAIL\tinternal/store\n"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(transcriptLines), 0o600); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+
+	convID := "conv-agy-track-456"
+	postPayload := hookStdin(t, map[string]any{
+		"conversationId": convID,
+		"workspacePaths": []string{ws},
+		"transcriptPath": transcriptPath,
+		"hookEventName":  "PostToolUse",
+		"stepIdx":        5,
+		"toolCall": map[string]any{
+			"id":   "toolu_01",
+			"name": "run_command",
+			"args": map[string]any{"CommandLine": "go test ./..."},
+		},
+	})
+	fake := &fakeBackend{hookResp: &model.HookEventResponse{
+		Action:  "inject_card",
+		Message: "Known fix: enable WAL mode and busy_timeout=5000.",
+	}}
+	code, stdout, stderr := runCLIWithStdin(t, postPayload, standaloneDeps(fake), "hook", "--standalone", "--harness", "agy", "--phase", "post")
+	if code != exitOK || strings.TrimSpace(stdout) != "{}" {
+		t.Fatalf("agy post = (%d, %q, %q), want (0, {}, '')", code, stdout, stderr)
+	}
+	fake.locked(func() {
+		if len(fake.hookReqs) != 1 {
+			t.Fatalf("backend saw %d requests, want 1", len(fake.hookReqs))
+		}
+		req := fake.hookReqs[0]
+		if !req.HasExit || req.ExitCode != 1 || !strings.Contains(req.Output, "SQLITE_BUSY: database is locked") {
+			t.Fatalf("transcript enrichment missed exit/output: %+v", req)
+		}
+	})
+
+	// PreInvocation drains staged card into injectSteps WITHOUT calling the backend.
+	preInvokePayload := hookStdin(t, map[string]any{
+		"conversationId":  convID,
+		"hookEventName":   "PreInvocation",
+		"invocationNum":   3,
+		"initialNumSteps": 6,
+	})
+	preFake := &fakeBackend{}
+	code, stdout, stderr = runCLIWithStdin(t, preInvokePayload, standaloneDeps(preFake), "hook", "--standalone", "--harness", "agy", "--phase", "pre-invoke")
+	if code != exitOK {
+		t.Fatalf("agy pre-invoke = %d (%s)", code, stderr)
+	}
+	preFake.locked(func() {
+		if len(preFake.hookReqs) != 0 {
+			t.Fatalf("PreInvocation must not call backend, got %d calls", len(preFake.hookReqs))
+		}
+	})
+	var env agyPreInvocationEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("decode PreInvocation output: %v (%q)", err, stdout)
+	}
+	if len(env.InjectSteps) != 1 {
+		t.Fatalf("len(InjectSteps) = %d, want 1 (%q)", len(env.InjectSteps), stdout)
+	}
+	msg := env.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(msg, "busy_timeout=5000") || !strings.Contains(msg, `advisory="true"`) {
+		t.Fatalf("injected systemMessage missing framed card: %q", msg)
+	}
+
+	// Second PreInvocation is drained and returns {}.
+	code, stdout, _ = runCLIWithStdin(t, preInvokePayload, standaloneDeps(preFake), "hook", "--standalone", "--harness", "agy", "--phase", "pre-invoke")
+	if code != exitOK || strings.TrimSpace(stdout) != "{}" {
+		t.Fatalf("second pre-invoke = (%d, %q), want (0, {})", code, stdout)
+	}
+}

@@ -27,12 +27,12 @@ Use the MCP tools of the `webtile-track` server when connected. Otherwise run th
 
 ## When to call each tool
 
-- `lookup`: after a command fails with a non-trivial error (compiler, test, race, or panic output, or a diagnostic code). Pass `error_output` with the failing lines, or `query` for a symptom. Add `files` and `symbols` when known. Skip trivial typos and output you already understand.
+- `lookup`: after a command fails with a non-trivial error (compiler, test, race, or panic output, or a diagnostic code). Pass `error_output`, `query`, `diag_code`, `files`, and/or `symbols` (there is no `kind` parameter). Skip trivial typos and output you already understand.
 - `precheck`: before editing files. Pass the target paths in `files`. `found` lists active dead ends and coupled files for those paths. Read them before choosing an approach.
 - `record`: after a fix is verified, meaning the failing command now passes. Save the cause and the approach, not the transcript. Fill `title`, `error_pattern` or `error_output`, `files`, `root_cause`, `dead_ends` (attempts that failed), `fix_pattern`, and `verify_repro` / `verify_confirm` when known. Keep fields short; server caps apply.
   - Set `supersedes` to the old card ID when a saved card was wrong.
   - Do not record guesses or an unconfirmed fix.
-- `feedback`: after you used a card. `worked` (it solved the problem), `failed` (applied, did not solve it), `stale` (the code moved on), `did_not_apply` (it did not fit this failure). Send one result per card per use.
+- `feedback`: after you used a card. Pass `card_id` and `result` (exact enum: `"worked"`, `"failed"`, `"stale"`, or `"did_not_apply"` — parameter name is `result`, not `outcome`), plus optional `note` and `run_ref`. Send one result per card per use.
 - `inspect`: read one card by `id`, list unrefined drafts (`mode: "drafts"`), or view `mode: "stats"` and `mode: "quarantine"`. Check provenance before trusting an old card.
 
 ## Typical flow

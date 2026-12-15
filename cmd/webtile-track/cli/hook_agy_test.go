@@ -2,8 +2,10 @@ package cli
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +15,7 @@ import (
 
 // agyCommandContent renders the transcript content of a finished shell command step.
 func agyCommandContent(code int, output string) string {
-	return "Created At: 2026-12-15T21:00:00Z\nCommand exited with code " + string(rune('0'+code)) + ".\n\nCommand output:\n" + output
+	return "Created At: 2026-12-15T21:00:00Z\nCommand exited with code " + strconv.Itoa(code) + ".\n\nCommand output:\n" + output
 }
 
 // writeAgyTranscript writes one JSON record per line.
@@ -57,9 +59,7 @@ func agyCommandPayload(ws string, stepIdx int, extra map[string]any) map[string]
 		"conversationId": "c-1", "hookEventName": "PostToolUse", "cwd": ws, "stepIdx": stepIdx,
 		"toolCall": map[string]any{"id": "t1", "name": "run_command", "args": map[string]any{"CommandLine": "go test ./..."}},
 	}
-	for k, v := range extra {
-		payload[k] = v
-	}
+	maps.Copy(payload, extra)
 	return payload
 }
 

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +17,7 @@ import (
 func codexCommandExecutionLine(callID string, exitCode int, output string) string {
 	return `{"timestamp":"2026-12-15T23:19:16.571Z","ordinal":12,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"` +
 		callID + `","process_id":"40391","command":["/bin/bash","-lc","make"],"source":"unified_exec_startup","status":"failed","aggregated_output":"` +
-		output + `","exit_code":` + string(rune('0'+exitCode)) + `,"duration":{"secs":0,"nanos":3566}},"thread_id":"t1","turn_id":"u1"}}`
+		output + `","exit_code":` + strconv.Itoa(exitCode) + `,"duration":{"secs":0,"nanos":3566}},"thread_id":"t1","turn_id":"u1"}}`
 }
 
 func codexFunctionCallOutputLine(callID, text string) string {

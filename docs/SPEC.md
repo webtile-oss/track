@@ -146,8 +146,9 @@ Server identity: `webtile-track` (`Webtile Track`), using `github.com/modelconte
 Supports `--harness claude|codex|pi|opencode|generic` and `--phase pre|post`:
 
 - **`pre` (Edit/Write `PreToolUse`):** Runs `precheck` on target file(s). Emits compact `additionalContext` **only** when active `dead_ends` or high-confidence scars exist; emits nothing otherwise. Never returns `decision: "block"`.
-- **`post` (Bash/Edit `PostToolUse`):**
-  - On failing command (exit != 0): extracts signature, updates active episode, runs `lookup`; injects 1 compact Pattern Card **only** if a `verified` (or exact-fingerprint `draft`) match clears the cutoff. Silent on miss.
+- **`post` (Bash/Edit `PostToolUse`, and Claude Code `PostToolUseFailure` for Bash):**
+  - On failing command (exit != 0): extracts signature, updates active episode, runs `lookup`; injects 1 compact Pattern Card **only** if a `verified` (or exact-fingerprint `draft`) match clears the cutoff. Silent on miss. A failure lookup is strict: the card must contain every distinctive term of the failure and share an anchor with it, so a failure that no card describes stays silent.
+  - Exit status per harness: Claude Code Bash results carry none, so a `PostToolUseFailure` event is a failure (the code is read from its `Exit code N` text) and an uninterrupted `PostToolUse` Bash result is a pass; Antigravity reports it in the `run_command` result, or in the transcript record of exactly that step (`transcript_full.jsonl` and the step's `output.txt` when the compact record was cut); Pi reports it in `structuredContent.exit_code`; Codex sends none, so for `Bash` only it is read from the session rollout named by `transcript_path`, and a Codex result with no rollout (an ephemeral session) is answered by a read-only lookup that injects a card only for the exact failure it records.
   - On edit: attaches touched files to active episode (silent).
   - On command transitioning fail -> pass after >= 1 edit: saves `draft` card and emits a single 2-line nudge inviting the agent to call `record` with `root_cause` and `dead_ends`.
 

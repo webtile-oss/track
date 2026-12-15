@@ -63,7 +63,7 @@ type Options struct {
 	Harness string
 	// UpdateCheck explicitly sets the daily release check preference to "on" or "off" (empty leaves it unset).
 	UpdateCheck string
-	// Hooks is "on" to wire the silent PreToolUse and PostToolUse hooks, "off" to skip them without asking, or
+	// Hooks is "on" to wire the silent PreToolUse, PostToolUse, and PostToolUseFailure hooks, "off" to skip them without asking, or
 	// empty to ask once on the controlling terminal (and leave them unwired with --yes).
 	Hooks string
 	// Skill selects where SKILL.md is managed: "user" (default when empty), "project", or "off".

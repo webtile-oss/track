@@ -29,8 +29,24 @@ const (
 	hookMaxFiles           = 32
 	agyPendingTTL          = 5 * time.Minute
 	agyTranscriptTailBytes = 128 << 10
-	agyTranscriptOutputCap = 16 << 10
+	// agyFullTranscriptTailBytes bounds how much of the end of transcript_full.jsonl is searched for a step. A step that
+	// printed more than this is read from its output file instead.
+	agyFullTranscriptTailBytes = 8 << 20
+	// agyStepOutputBytes bounds one steps/<N>/output.txt read.
+	agyStepOutputBytes     = 1 << 20
+	agyTranscriptOutputCap = 256 << 10
 )
+
+// agyFlushRetries and agyFlushWait bound the wait for Antigravity to flush the transcript record of the step that
+// just finished. The hook runs before the record is always written, and a record that is not there yet must not be
+// replaced by an older one.
+var (
+	agyFlushRetries = 3
+	agyFlushWait    = 50 * time.Millisecond
+)
+
+// agyCommandTools are the Antigravity tools that run a shell command.
+var agyCommandTools = []string{"run_command", "shell_exec"}
 
 // hookHarnesses lists the --harness values hook accepts.
 var hookHarnesses = []string{"claude", "agy", "codex", "pi", "opencode", "generic"}
@@ -169,18 +185,11 @@ func runHook(ctx context.Context, args []string, e runEnv) int {
 	}
 	payload.phase = effectivePhase
 
-	// On Antigravity PostToolUse, stdout/stderr of run_command is written to transcriptPath rather than stdin;
-	// enrich payload from the matching GENERIC transcript step so Track sees real failure output and exit codes.
-	if harnessName == "agy" && payload.phase == "post" && payload.transcriptPath != "" &&
-		(payload.output == "" || isTrivialExitStatus(payload.output)) {
-		if tOut, tCode, found := readAgyTranscriptCommandOutput(payload.transcriptPath, payload.stepIdx); found {
-			if tOut != "" {
-				payload.output = tOut
-			}
-			if !payload.hasExit || tCode != 0 {
-				payload.exitCode, payload.hasExit = tCode, true
-			}
-		}
+	// On Antigravity PostToolUse, a shell command reports its exit code and output in the result string or, when the
+	// result is absent, in the transcript. Only shell commands take part: an edit or a read has no exit code of its own
+	// and must stay an edit, whatever an earlier command in the transcript did.
+	if harnessName == "agy" && payload.phase == "post" && isAgyCommandTool(payload.toolName) {
+		payload.enrichAgyCommand()
 	}
 
 	ws := strings.TrimSpace(*workspace)
@@ -732,83 +741,196 @@ func writeHookResponse(w io.Writer, getenv func(string) string, harness, phase, 
 
 var agyCommandExitPattern = regexp.MustCompile(`Command exited with code (\d+)\.`)
 
-func isTrivialExitStatus(s string) bool {
-	trimmed := strings.TrimSpace(s)
-	return trimmed == "" || exitStatusPattern.MatchString(trimmed) && len(trimmed) < 40
+// isAgyCommandTool reports whether name is an Antigravity tool that runs a shell command.
+func isAgyCommandTool(name string) bool {
+	return slices.Contains(agyCommandTools, strings.ToLower(strings.TrimSpace(name)))
 }
 
-// readAgyTranscriptCommandOutput reads the tail of Antigravity's JSONL transcript to recover the exit code
-// and stdout/stderr text of the matching GENERIC run_command step (which PostToolUse stdin omits).
+// enrichAgyCommand fills the exit code and output of an Antigravity shell command. The result string of the event
+// comes first: it holds the exit line and the command output. Antigravity may send no result, or one cut short, and
+// then the transcript record of exactly this step is read, in full when the compact record was cut.
+func (p *hookPayload) enrichAgyCommand() {
+	if code, body, ok := parseAgyCommandResult(p.output); ok {
+		p.exitCode, p.hasExit, p.output = code, true, body
+		if !agyTextTruncated(body) {
+			return
+		}
+	}
+	if p.transcriptPath == "" || p.stepIdx <= 0 {
+		return
+	}
+	if out, code, found := readAgyTranscriptCommandOutput(p.transcriptPath, p.stepIdx); found {
+		if out != "" {
+			p.output = out
+		}
+		p.exitCode, p.hasExit = code, true
+	}
+}
+
+// parseAgyCommandResult reads the exit code and the command output from the result text of a finished command.
+func parseAgyCommandResult(result string) (code int, body string, ok bool) {
+	m := agyCommandExitPattern.FindStringSubmatch(result)
+	if m == nil {
+		return 0, "", false
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, "", false
+	}
+	return n, extractAgyCommandBody(result), true
+}
+
+// agyStep is one record of an Antigravity transcript file.
+type agyStep struct {
+	StepIndex       int      `json:"step_index"`
+	Type            string   `json:"type"`
+	Content         string   `json:"content"`
+	TruncatedFields []string `json:"truncated_fields"`
+}
+
+// agyTextTruncated reports whether text says that part of it was cut: a "<truncated N bytes>" marker, or a pointer to
+// the step's output file.
+func agyTextTruncated(text string) bool {
+	return strings.Contains(text, "<truncated ") || strings.Contains(text, "output.txt")
+}
+
+// truncated reports whether the record holds only part of the command output.
+func (s agyStep) truncated() bool {
+	return slices.Contains(s.TruncatedFields, "content") || agyTextTruncated(s.Content)
+}
+
+// readAgyTranscriptCommandOutput recovers the exit code and the full output of the shell command that ran as step
+// stepIdx. The record must be exactly that step: an older command's record never stands in for a step that is not
+// written yet, so Antigravity is given a short bounded time to flush it. When the compact transcript cut the output,
+// the sibling transcript_full.jsonl and then the step's output file supply the rest.
 func readAgyTranscriptCommandOutput(path string, stepIdx int) (string, int, bool) {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
+	if stepIdx <= 0 {
 		return "", 0, false
 	}
-	f, err := os.Open(path) //nolint:gosec // G304: transcriptPath is provided by the local Antigravity harness.
+	var rec agyStep
+	var code int
+	for attempt := 0; ; attempt++ {
+		var highest int
+		var found bool
+		rec, highest, found = findAgyCommandStep(path, stepIdx, agyTranscriptTailBytes)
+		if found {
+			c, ok := agyStepExitCode(rec.Content)
+			if !ok {
+				return "", 0, false
+			}
+			code = c
+			break
+		}
+		if highest >= stepIdx || attempt >= agyFlushRetries {
+			return "", 0, false
+		}
+		time.Sleep(agyFlushWait)
+	}
+
+	dir := filepath.Dir(path)
+	content := rec.Content
+	if rec.truncated() {
+		if filepath.Base(path) != agyFullTranscriptName {
+			if full, _, ok := findAgyCommandStep(filepath.Join(dir, agyFullTranscriptName), stepIdx, agyFullTranscriptTailBytes); ok {
+				if _, hasExit := agyStepExitCode(full.Content); hasExit {
+					content = full.Content
+				}
+			}
+		}
+		if agyTextTruncated(content) {
+			if out, ok := readAgyStepOutputFile(dir, stepIdx); ok {
+				return truncateAgyOutput(out), code, true
+			}
+		}
+	}
+	return extractAgyCommandBody(content), code, true
+}
+
+// agyFullTranscriptName is the transcript that holds every step's content untruncated.
+const agyFullTranscriptName = "transcript_full.jsonl"
+
+// agyStepExitCode returns the exit code that the content of a command step reports.
+func agyStepExitCode(content string) (int, bool) {
+	m := agyCommandExitPattern.FindStringSubmatch(content)
+	if m == nil {
+		return 0, false
+	}
+	n, err := strconv.Atoi(m[1])
+	return n, err == nil
+}
+
+// findAgyCommandStep searches the last window bytes of the transcript at path for the GENERIC record of exactly step
+// stepIdx that reports a command exit. highest is the largest step index of any record in the window, which tells
+// the caller whether the step could still be flushed.
+func findAgyCommandStep(path string, stepIdx int, window int64) (rec agyStep, highest int, found bool) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return agyStep{}, 0, false
+	}
+	f, err := os.Open(path) //nolint:gosec // G304: the transcript path is provided by the local Antigravity harness.
 	if err != nil {
-		return "", 0, false
+		return agyStep{}, 0, false
 	}
 	defer func() { _ = f.Close() }()
 
 	start := int64(0)
-	if info.Size() > agyTranscriptTailBytes {
-		start = info.Size() - agyTranscriptTailBytes
-	}
-	if start > 0 {
+	if info.Size() > window {
+		start = info.Size() - window
 		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			return "", 0, false
+			return agyStep{}, 0, false
 		}
 	}
-	data, err := io.ReadAll(io.LimitReader(f, agyTranscriptTailBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, window+1))
 	if err != nil || len(data) == 0 {
-		return "", 0, false
+		return agyStep{}, 0, false
 	}
 	lines := bytes.Split(data, []byte("\n"))
-	firstIdx := 0
+	first := 0
 	if start > 0 && len(lines) > 1 {
-		// Drop partial leading line after tail seek.
-		firstIdx = 1
+		// Drop the partial leading line that the tail seek cut.
+		first = 1
 	}
-	var fallbackOut string
-	var fallbackCode int
-	hasFallback := false
-
-	for i := len(lines) - 1; i >= firstIdx; i-- {
+	for i := len(lines) - 1; i >= first; i-- {
 		line := bytes.TrimSpace(lines[i])
 		if len(line) == 0 || line[0] != '{' {
 			continue
 		}
-		var rec struct {
-			StepIndex int    `json:"step_index"`
-			Type      string `json:"type"`
-			Content   string `json:"content"`
-		}
-		if err := json.Unmarshal(line, &rec); err != nil {
+		var r agyStep
+		if err := json.Unmarshal(line, &r); err != nil {
 			continue
 		}
-		if rec.Type != "GENERIC" || rec.Content == "" {
+		highest = max(highest, r.StepIndex)
+		if found || r.StepIndex != stepIdx || r.Type != "GENERIC" || r.Content == "" {
 			continue
 		}
-		m := agyCommandExitPattern.FindStringSubmatch(rec.Content)
-		if m == nil {
-			continue
-		}
-		code, err := strconv.Atoi(m[1])
-		if err != nil {
-			continue
-		}
-		out := extractAgyCommandBody(rec.Content)
-		if stepIdx > 0 && rec.StepIndex == stepIdx {
-			return out, code, true
-		}
-		if !hasFallback {
-			fallbackOut, fallbackCode, hasFallback = out, code, true
-			if stepIdx <= 0 {
-				return fallbackOut, fallbackCode, true
-			}
+		if _, ok := agyStepExitCode(r.Content); ok {
+			rec, found = r, true
 		}
 	}
-	return fallbackOut, fallbackCode, hasFallback
+	return rec, highest, found
+}
+
+// readAgyStepOutputFile reads steps/<stepIdx>/output.txt under dir, the file where Antigravity keeps the whole output of
+// a step. The read goes through os.Root, so a link cannot lead out of dir.
+func readAgyStepOutputFile(dir string, stepIdx int) (string, bool) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = root.Close() }()
+	f, err := root.Open(filepath.Join("steps", strconv.Itoa(stepIdx), "output.txt"))
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = f.Close() }()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, agyStepOutputBytes))
+	if err != nil || len(data) == 0 {
+		return "", false
+	}
+	return string(data), true
 }
 
 func extractAgyCommandBody(content string) string {
@@ -816,12 +938,17 @@ func extractAgyCommandBody(content string) string {
 	if _, after, ok := strings.Cut(normalized, "Command output:\n"); ok {
 		normalized = after
 	}
-	normalized = strings.TrimSpace(normalized)
-	if len(normalized) > agyTranscriptOutputCap {
+	return truncateAgyOutput(strings.TrimSpace(normalized))
+}
+
+// truncateAgyOutput keeps the head and the tail of output that is longer than the cap.
+func truncateAgyOutput(output string) string {
+	output = strings.TrimSpace(output)
+	if len(output) > agyTranscriptOutputCap {
 		half := agyTranscriptOutputCap / 2
-		normalized = normalized[:half] + "\n...\n" + normalized[len(normalized)-half:]
+		output = output[:half] + "\n...\n" + output[len(output)-half:]
 	}
-	return normalized
+	return output
 }
 
 func agyPendingPath(getenv func(string) string, conversationID string) (string, bool) {

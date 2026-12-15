@@ -325,13 +325,24 @@ func extractHookPayload(root map[string]any, harness string) hookPayload {
 		output:         outputText(response),
 		transcriptPath: firstString(root, "transcriptPath", "transcript_path"),
 	}
+	if out := structuredOutput(root); out != "" {
+		p.output = out
+	}
 	if idx, ok := intValue(firstValue(root, "stepIdx", "step_index", "stepIndex")); ok && idx > 0 {
 		p.stepIdx = idx
 	}
+	p.applyExit(root, response, harness)
+	p.files = filesOf(root, inputs, p.command)
+	return p
+}
+
+// applyExit sets the exit status of the payload from the tool response, the top level, or the error text, in that
+// order, and for Claude Code from the event that fired.
+func (p *hookPayload) applyExit(root map[string]any, response any, harness string) {
 	switch {
 	case harness == "claude" && p.event == hookEventPostToolUseFailure:
 		p.applyClaudeToolFailure(root)
-	case harness == "claude" && p.event == hookEventPostToolUse && strings.EqualFold(toolName, "Bash") && claudeBashPassed(root, response):
+	case harness == "claude" && p.event == hookEventPostToolUse && strings.EqualFold(p.toolName, "Bash") && claudeBashPassed(root, response):
 		p.exitCode, p.hasExit = 0, true
 	default:
 		if code, ok := exitCodeOf(response); ok {
@@ -347,8 +358,6 @@ func extractHookPayload(root map[string]any, harness string) hookPayload {
 			p.exitCode, p.hasExit = 1, true
 		}
 	}
-	p.files = filesOf(root, inputs, p.command)
-	return p
 }
 
 // Hook event names that webtile-track tells apart.
@@ -656,7 +665,8 @@ func joinNonEmpty(parts ...string) string {
 	return strings.Join(kept, "\n")
 }
 
-// exitCodeOf returns the explicit exit status of a tool response object, looking through metadata and details.
+// exitCodeOf returns the explicit exit status of a tool response object, looking through metadata, details, and
+// structuredContent.
 func exitCodeOf(v any) (int, bool) {
 	m, ok := v.(map[string]any)
 	if !ok {
@@ -667,12 +677,25 @@ func exitCodeOf(v any) (int, bool) {
 			return code, true
 		}
 	}
-	for _, key := range []string{"metadata", "details"} {
+	for _, key := range []string{"metadata", "details", "structuredContent", "structured_content"} {
 		if code, ok := exitCodeOf(m[key]); ok {
 			return code, true
 		}
 	}
 	return 0, false
+}
+
+// structuredOutput returns the untruncated command output that a Pi bash result carries in structuredContent. Pi
+// puts the exit code and the output there, and only a text rendering of the output, with an exit trailer, in content.
+func structuredOutput(root map[string]any) string {
+	for _, key := range []string{"structuredContent", "structured_content"} {
+		if sc, ok := root[key].(map[string]any); ok {
+			if out := firstString(sc, "output"); out != "" {
+				return out
+			}
+		}
+	}
+	return ""
 }
 
 // intValue parses a JSON number or numeric string as an int.

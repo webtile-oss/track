@@ -77,6 +77,14 @@ func WithStoreDriver(name string) Option {
 	}
 }
 
+// WithReadOnly configures Service to open existing repository stores in read-only mode so that read-only
+// commands work inside sandboxes where the data directory is not writable.
+func WithReadOnly(ro bool) Option {
+	return func(s *Service) {
+		s.readOnly = ro
+	}
+}
+
 // Service is the local Webtile Track backend. Every method is safe for concurrent use: repository
 // stores are pooled with reference counts, and the episode and pass caches guard their state with
 // their own locks.
@@ -84,6 +92,7 @@ type Service struct {
 	cfg      config.Config
 	dataDir  string
 	driver   string
+	readOnly bool
 	now      func() time.Time
 	logger   *slog.Logger
 	checker  *freshness.Checker
@@ -161,7 +170,7 @@ func (l *lease) release() {
 
 // repoPaths returns the repository-relative paths of the leased repository's files.
 func (l *lease) repoPaths(files []string) []string {
-	return repoPaths(l.ident.Root, files)
+	return repoPathsFor(l.ident, files)
 }
 
 // acquire resolves workspace to its repository identity and leases the pooled store of that repository.
@@ -215,12 +224,15 @@ func (s *Service) dbPath(repoID string) (string, error) {
 	return config.RepoDBPath(dir, repoID), nil
 }
 
-// openStore creates the store directory, refuses a network filesystem, and opens the repository database.
-// The directory must exist before the filesystem check, which inspects it.
+// openStore creates the store directory (unless opening an existing database read-only), refuses a network
+// filesystem, and opens the repository database.
 func (s *Service) openStore(ctx context.Context, dbPath string) (*store.SQLiteStore, error) {
 	dir := filepath.Dir(dbPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, terr.Wrap(terr.CodeStoreUnavailable, fmt.Sprintf("create store directory %s", dir), err)
+	roExisting := s.readOnly && storeFileExists(dbPath)
+	if !roExisting {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, terr.Wrap(terr.CodeStoreUnavailable, fmt.Sprintf("create store directory %s", dir), err)
+		}
 	}
 	if err := repoid.CheckLocalFS(dir); err != nil {
 		return nil, err
@@ -229,15 +241,22 @@ func (s *Service) openStore(ctx context.Context, dbPath string) (*store.SQLiteSt
 		DriverName:    s.driver,
 		MaxReadConns:  s.cfg.MaxReadConns,
 		BusyTimeoutMs: s.cfg.BusyTimeoutMs,
+		ReadOnly:      roExisting,
 	})
 }
 
-// repoPaths returns the distinct repository-relative paths of the files that lie inside root, in first-seen
-// order, at most maxAnchorFiles of them. Files outside root are dropped.
-func repoPaths(root string, files []string) []string {
+// storeFileExists reports whether path names an existing regular file.
+func storeFileExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
+}
+
+// repoPathsFor resolves files against ident (checking ident.Dir first for relative paths from a monorepo
+// subdirectory, and mapping symlink aliases onto ident.Root) and returns distinct repository-relative paths.
+func repoPathsFor(ident repoid.Identity, files []string) []string {
 	var out []string
 	for _, f := range files {
-		rel, ok := repoRelative(root, f)
+		rel, ok := repoRelativeFor(ident, f)
 		if !ok || slices.Contains(out, rel) {
 			continue
 		}
@@ -249,12 +268,20 @@ func repoPaths(root string, files []string) []string {
 	return out
 }
 
-// repoRelative returns file as a clean slash-separated path relative to root. Absolute paths are resolved
-// through symbolic links when they exist and then made relative to root. Either kind is spelled as the file
-// system stores it, so on a case-insensitive volume "Main.go" and "main.go" name one file, and a path printed under
-// another spelling of the repository directory still lies inside root. It reports false for empty paths, paths that
-// contain NUL, and paths that leave root.
+// repoRelative returns file as a clean slash-separated path relative to root.
 func repoRelative(root, file string) (string, bool) {
+	return repoRelativeFor(repoid.Identity{Root: root, Dir: root}, file)
+}
+
+// repoRelativeFor returns file as a clean slash-separated path relative to ident.Root. Relative paths are resolved
+// against ident.Dir first when the caller is in a subdirectory and the file exists there, then against ident.Root.
+// Absolute paths resolve symlinks (or match ident.Aliases when the target does not exist) and normalize disk casing.
+func repoRelativeFor(ident repoid.Identity, file string) (string, bool) {
+	root := ident.Root
+	cwd := ident.Dir
+	if cwd == "" {
+		cwd = root
+	}
 	file = strings.TrimSpace(file)
 	if file == "" || strings.ContainsRune(file, 0) {
 		return "", false
@@ -262,9 +289,18 @@ func repoRelative(root, file string) (string, bool) {
 	if filepath.IsAbs(file) {
 		if resolved, err := filepath.EvalSymlinks(file); err == nil {
 			file = resolved
+		} else {
+			file = rewriteRootAlias(file, root, ident.Aliases)
 		}
 	} else {
-		file = filepath.Join(root, file)
+		candidate := filepath.Join(root, file)
+		if cwd != root {
+			subCandidate := filepath.Join(cwd, file)
+			if _, err := os.Stat(subCandidate); err == nil {
+				candidate = subCandidate
+			}
+		}
+		file = candidate
 	}
 	rel, err := filepath.Rel(root, repoid.CanonicalDiskPath(file))
 	if err != nil {
@@ -278,15 +314,40 @@ func repoRelative(root, file string) (string, bool) {
 	return clean, true
 }
 
+// rewriteRootAlias rewrites an absolute path under one of aliases to the corresponding path under root so a
+// missing or unresolvable file named through a symlinked workspace still resolves inside root.
+func rewriteRootAlias(abs, root string, aliases []string) string {
+	slashAbs := filepath.ToSlash(abs)
+	for _, alias := range aliases {
+		slashAlias := strings.TrimRight(filepath.ToSlash(alias), "/")
+		if slashAlias == "" {
+			continue
+		}
+		if slashAbs == slashAlias {
+			return root
+		}
+		if rest, ok := strings.CutPrefix(slashAbs, slashAlias+"/"); ok {
+			return filepath.Join(root, filepath.FromSlash(rest))
+		}
+	}
+	return abs
+}
+
 // extractSignature scrubs secrets from output and derives its signature, using pass as the passing baseline
 // for pass/fail differencing. Blank output yields a signature with no fingerprints, so that empty text can
 // never match a card or collide with another empty record.
-func extractSignature(output, pass, root string) signature.Extracted {
+func extractSignature(output, pass string, ident repoid.Identity, skipGoRaise bool) signature.Extracted {
 	scrubbed, _ := safety.ScrubText(output)
 	if strings.TrimSpace(scrubbed) == "" {
 		return signature.Extracted{AlgoVersion: model.SignatureAlgoVersion}
 	}
-	return signature.Extract(signature.Input{RawOutput: scrubbed, PassOutput: pass, RepoRoot: root})
+	return signature.Extract(signature.Input{
+		RawOutput:       scrubbed,
+		PassOutput:      pass,
+		RepoRoot:        ident.Root,
+		RepoAliases:     ident.Aliases,
+		SkipGoRaiseSite: skipGoRaise,
+	})
 }
 
 // truncateRunes returns s cut to at most n runes.

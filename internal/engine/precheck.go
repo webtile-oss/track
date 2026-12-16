@@ -44,11 +44,13 @@ func (s *Service) Precheck(ctx context.Context, req model.PrecheckRequest) (*mod
 }
 
 // precheckFiles builds the warnings for files, which must be repository-relative. Warnings follow the order of files.
+// Only cards that carry dead ends or blast radius are queried (filtered in SQL before LIMIT), and heavily downvoted
+// cards are excluded unless includeStale is set.
 func (s *Service) precheckFiles(ctx context.Context, l *lease, files []string, includeStale bool, limit int) ([]model.PrecheckWarning, error) {
 	if len(files) == 0 {
 		return nil, nil
 	}
-	cards, err := l.st.CardsByFile(ctx, files, includeStale, limit)
+	cards, err := l.st.ScarCardsByFile(ctx, files, includeStale, limit*candidateFactor)
 	if err != nil {
 		return nil, err
 	}
@@ -64,9 +66,16 @@ func (s *Service) precheckFiles(ctx context.Context, l *lease, files []string, i
 	perFile := make(map[string][]model.PrecheckWarning)
 	var head string
 	if len(cards) > 0 {
-		head = s.repoHead(ctx, l.ident.Root)
+		head = s.repoHead(ctx, l.ident)
 	}
+	kept := 0
 	for _, c := range cards {
+		if kept >= limit {
+			break
+		}
+		if !includeStale && !model.TrustedForInjection(c.Provenance.WorkedCount, c.Provenance.FailedCount) {
+			continue
+		}
 		card, anchors, err := s.liveCheck(ctx, l, c, head)
 		if err != nil {
 			return nil, err
@@ -77,6 +86,7 @@ func (s *Service) precheckFiles(ctx context.Context, l *lease, files []string, i
 		if len(card.DeadEnds) == 0 && len(card.BlastRadius) == 0 {
 			continue
 		}
+		added := false
 		for _, file := range files {
 			if !anchoredOn(anchors, file) {
 				continue
@@ -91,6 +101,10 @@ func (s *Service) precheckFiles(ctx context.Context, l *lease, files []string, i
 				BlastRadius: card.BlastRadius,
 				Coupled:     coupled[file],
 			})
+			added = true
+		}
+		if added {
+			kept++
 		}
 	}
 

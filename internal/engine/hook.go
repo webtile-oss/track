@@ -100,7 +100,7 @@ func (s *Service) hookFailure(ctx context.Context, req model.HookEventRequest) (
 	if command != "" {
 		baseline, _ = s.passes.get(passKey{repoID: ident.ID, command: command})
 	}
-	sig := extractSignature(req.Output, baseline, ident.Root)
+	sig := extractSignature(req.Output, baseline, ident, true)
 	if command != "" {
 		s.episodes.failed(episodeKey{repoID: ident.ID, sessionID: req.SessionID, command: command}, sig)
 	}
@@ -137,7 +137,7 @@ func (s *Service) hookKnownFailure(ctx context.Context, req model.HookEventReque
 	if err != nil {
 		return nil, err
 	}
-	sig := extractSignature(req.Output, "", ident.Root)
+	sig := extractSignature(req.Output, "", ident, true)
 	if sig.FPApp == "" {
 		return silentResponse(), nil
 	}
@@ -247,7 +247,7 @@ func (s *Service) hookEdit(ctx context.Context, req model.HookEventRequest) (*mo
 	if err != nil {
 		return nil, err
 	}
-	files := repoPaths(ident.Root, req.Files)
+	files := repoPathsFor(ident, req.Files)
 	if len(files) > 0 {
 		s.episodes.touch(ident.ID, req.SessionID, true, sampleFiles(ident.Root, files))
 	}

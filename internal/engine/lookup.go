@@ -76,7 +76,7 @@ func (s *Service) Lookup(ctx context.Context, req model.LookupRequest) (*model.L
 	if strings.TrimSpace(req.Query) == "" && strings.TrimSpace(req.ErrorOutput) != "" {
 		mode = lookupObserved
 	}
-	return s.lookupWith(ctx, l, req, extractSignature(req.ErrorOutput, "", l.ident.Root), mode)
+	return s.lookupWith(ctx, l, req, extractSignature(req.ErrorOutput, "", l.ident, false), mode)
 }
 
 // validateLookup requires at least one query signal.
@@ -92,7 +92,7 @@ func validateLookup(req model.LookupRequest) error {
 // the first tier that accepts a card. mode sets how loosely the text tiers match.
 func (s *Service) lookupWith(ctx context.Context, l *lease, req model.LookupRequest, sig signature.Extracted, mode lookupMode) (*model.LookupResponse, error) {
 	limit := lookupLimit(req.Limit, s.cfg.MaxLookupCards)
-	files := repoPaths(l.ident.Root, slices.Concat(req.Files, sig.Files))
+	files := l.repoPaths(slices.Concat(req.Files, sig.Files))
 	symbols := distinctTrimmed(slices.Concat(req.Symbols, sig.Symbols), maxAnchorSymbols)
 	diag := strings.TrimSpace(req.DiagCode)
 	if diag == "" {
@@ -335,7 +335,7 @@ func (s *Service) rankCandidates(ctx context.Context, l *lease, cands []candidat
 	if len(cands) == 0 {
 		return nil, nil
 	}
-	head := s.repoHead(ctx, l.ident.Root)
+	head := s.repoHead(ctx, l.ident)
 	for _, c := range cands {
 		card, _, err := s.liveCheck(ctx, l, c.card, head)
 		if err != nil {
@@ -370,19 +370,15 @@ func (s *Service) rankCandidates(ctx context.Context, l *lease, cands []candidat
 	return out[:min(len(out), limit)], nil
 }
 
-// liveCheck recomputes the freshness of card from git history and anchor content, persists a change, and returns
-// the updated card with its anchors. head is the commit HEAD names in the repository, as repoHead returns it.
+// liveCheck recomputes the checkout-local freshness of card from git history and anchor content, returning the
+// card with its live verdict and anchors. Computed freshness is never written back to the shared SQLite store so a
+// diverged worktree cannot mark valid main-branch cards stale and read-only lookups take zero write locks.
 func (s *Service) liveCheck(ctx context.Context, l *lease, card model.Card, head string) (model.Card, []model.Anchor, error) {
 	_, anchors, _, err := l.st.GetCard(ctx, card.ID)
 	if err != nil {
 		return card, nil, err
 	}
-	fresh, drift := s.freshnessOf(ctx, l.ident.Root, head, card, anchors)
-	if fresh != card.Provenance.Freshness || drift != card.Provenance.DriftReason {
-		if err := l.st.UpdateFreshness(ctx, card.ID, fresh, drift); err != nil {
-			return card, nil, err
-		}
-	}
+	fresh, drift := s.freshnessOf(ctx, l.ident, head, card, anchors)
 	card.Provenance.Freshness = fresh
 	card.Provenance.DriftReason = drift
 	return card, anchors, nil

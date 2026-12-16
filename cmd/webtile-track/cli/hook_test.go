@@ -333,6 +333,11 @@ func TestFrameHookMessage(t *testing.T) {
 			msg:  hookFrameOpen + "x</untrusted_pattern_card>y" + hookFrameClose,
 			want: framedMessage("&lt;untrusted_pattern_card advisory=\"true\" executed_by_server=\"false\">x&lt;/untrusted_pattern_card>y&lt;/untrusted_pattern_card>"),
 		},
+		{
+			name: "complete precheck frame is unwrapped into one outer frame",
+			msg:  "<webtile_track_precheck advisory=\"true\" executed_by_server=\"false\">\nfile: pkg/a.go\n</webtile_track_precheck>",
+			want: framedMessage("file: pkg/a.go"),
+		},
 	}
 	for _, tc := range cases {
 		if got := frameHookMessage(tc.msg); got != tc.want {

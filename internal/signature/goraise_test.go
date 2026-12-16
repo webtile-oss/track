@@ -148,3 +148,40 @@ func TestResolveGoRaiseSiteHonorsSourceFileList(t *testing.T) {
 		t.Fatalf("source list including load.go: ok=%v file=%q", ok, file)
 	}
 }
+
+func TestResolveGoRaiseSiteRejectsShortGenericTemplatesAndNonGoTools(t *testing.T) {
+	t.Parallel()
+	root := writeFixtureTree(t, map[string]string{
+		"pkg/err.go": "package pkg\nimport \"fmt\"\nfunc GenericErr(m string) error { return fmt.Errorf(\"error: %s\", m) }\nfunc LongErr(m string) error { return fmt.Errorf(\"database connection to server refused: %s\", m) }\n",
+	})
+	if file, sym, _, ok := ResolveGoRaiseSite(root, "psql: error: connection to server refused"); ok {
+		t.Fatalf("short generic template matched unrelated psql error: (%q, %q)", file, sym)
+	}
+	ex := Extract(Input{
+		RawOutput: "psql: database connection to server refused: port 5432\n",
+		RepoRoot:  root,
+	})
+	if ex.RaiseSite != "" || len(ex.Files) != 0 || len(ex.Symbols) != 0 {
+		t.Fatalf("non-Go psql output resolved Go raise site: raise=%q files=%v symbols=%v", ex.RaiseSite, ex.Files, ex.Symbols)
+	}
+	skipped := Extract(Input{
+		RawOutput:       "database connection to server refused: port 5432\n",
+		RepoRoot:        root,
+		SkipGoRaiseSite: true,
+	})
+	if skipped.RaiseSite != "" || len(skipped.Files) != 0 {
+		t.Fatalf("SkipGoRaiseSite still resolved raise site: raise=%q files=%v", skipped.RaiseSite, skipped.Files)
+	}
+}
+
+func TestExtractMasksSymlinkAliasesToRepoPlaceholder(t *testing.T) {
+	t.Parallel()
+	ex := Extract(Input{
+		RawOutput:   "Traceback (most recent call last):\n  File \"/work/sym/worker.py\", line 9, in run\n    int(\"x\")\nValueError: bad\n",
+		RepoRoot:    "/work/real",
+		RepoAliases: []string{"/work/sym"},
+	})
+	if len(ex.Files) != 1 || ex.Files[0] != "worker.py" {
+		t.Fatalf("symlink alias files = %v, want [worker.py]", ex.Files)
+	}
+}

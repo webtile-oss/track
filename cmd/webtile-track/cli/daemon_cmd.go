@@ -61,7 +61,7 @@ func runStatus(ctx context.Context, args []string, e runEnv) int {
 	if err != nil {
 		return reportError(e.stderr, err)
 	}
-	b, done, code := openBackend(ctx, e, cf, fs)
+	b, done, code := openReadOnlyBackend(ctx, e, cf, fs)
 	if b == nil {
 		return code
 	}

@@ -48,27 +48,36 @@ type masker struct {
 // /private/var/folders/x are one directory.
 var privateLinks = []string{"var", "tmp", "etc"}
 
-func newMasker(repoRoot string) masker {
-	return newMaskerFor(repoRoot, runtime.GOOS)
+func newMasker(repoRoot string, aliases ...string) masker {
+	return newMaskerFor(repoRoot, runtime.GOOS, aliases...)
 }
 
 // newMaskerFor returns the masker of a checkout root on the operating system goos. On macOS the canonical root of a
 // checkout under $TMPDIR starts with /private, which tools usually do not print, so the root without /private is
-// registered as well, and paths are matched without regard to case. Other systems match the root as written.
-func newMaskerFor(repoRoot, goos string) masker {
-	root := strings.TrimRight(strings.ReplaceAll(repoRoot, `\`, "/"), "/")
-	if root == "" {
-		return masker{}
-	}
-	m := masker{roots: []string{root}}
-	if goos != "darwin" {
-		return m
-	}
-	m.fold = true
-	if rest, ok := strings.CutPrefix(root, "/private/"); ok {
-		if first, _, _ := strings.Cut(rest, "/"); slices.Contains(privateLinks, first) {
-			m.roots = append(m.roots, "/"+rest)
+// registered as well, and paths are matched without regard to case. Any extra aliases (such as a symlink leading to
+// the checkout) are registered alongside the canonical root.
+func newMaskerFor(repoRoot, goos string, aliases ...string) masker {
+	m := masker{fold: goos == "darwin"}
+	addRoot := func(raw string) {
+		r := strings.TrimRight(strings.ReplaceAll(raw, `\`, "/"), "/")
+		if r == "" || slices.Contains(m.roots, r) {
+			return
 		}
+		m.roots = append(m.roots, r)
+		if goos == "darwin" {
+			if rest, ok := strings.CutPrefix(r, "/private/"); ok {
+				if first, _, _ := strings.Cut(rest, "/"); slices.Contains(privateLinks, first) {
+					alias := "/" + rest
+					if !slices.Contains(m.roots, alias) {
+						m.roots = append(m.roots, alias)
+					}
+				}
+			}
+		}
+	}
+	addRoot(repoRoot)
+	for _, a := range aliases {
+		addRoot(a)
 	}
 	return m
 }

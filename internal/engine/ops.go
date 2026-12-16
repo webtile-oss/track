@@ -106,6 +106,10 @@ func (s *Service) Inspect(ctx context.Context, req model.InspectRequest) (*model
 		if err != nil {
 			return nil, err
 		}
+		head := s.repoHead(ctx, l.ident)
+		fresh, drift := s.freshnessOf(ctx, l.ident, head, *card, anchors)
+		card.Provenance.Freshness = fresh
+		card.Provenance.DriftReason = drift
 		res.Card, res.Anchors, res.Outcomes = card, anchors, outcomes
 	case inspectModeDrafts:
 		drafts, err := l.st.ListCards(ctx, model.CardFilter{Tier: model.TierDraft, Limit: limit})

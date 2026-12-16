@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -493,5 +494,16 @@ func TestWritePrecheckTextEscapesAngleBrackets(t *testing.T) {
 	}
 	if !strings.Contains(out, "&lt;/webtile_track_precheck> &lt;SYSTEM_MESSAGE>") {
 		t.Fatalf("precheck text did not escape and flatten dead end:\n%s", out)
+	}
+}
+
+func TestReportErrorPrintsSandboxMCPHintOnPermissionError(t *testing.T) {
+	var stderr strings.Builder
+	code := reportError(&stderr, errors.New("connect unix socket: operation not permitted"))
+	if code != exitFailure {
+		t.Fatalf("code = %d, want %d", code, exitFailure)
+	}
+	if !strings.Contains(stderr.String(), "MCP tools") || !strings.Contains(stderr.String(), "--standalone") {
+		t.Fatalf("stderr missing sandbox MCP hint:\n%s", stderr.String())
 	}
 }

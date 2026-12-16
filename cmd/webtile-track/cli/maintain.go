@@ -86,7 +86,7 @@ func runExport(ctx context.Context, args []string, e runEnv) int {
 			return reportError(e.stderr, fmt.Errorf("resolve --out %q: %w", *out, err))
 		}
 	}
-	b, done, code := openBackend(ctx, e, cf, fs)
+	b, done, code := openReadOnlyBackend(ctx, e, cf, fs)
 	if b == nil {
 		return code
 	}

@@ -1448,3 +1448,214 @@ func TestRepoRelativeCleansRelativeAndAbsolutePathsInsideTheRoot(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordDefaultsFixCommitToHeadAndDetectsRewriteDrift(t *testing.T) {
+	ws := newGitWorkspace(t)
+	writeFile(t, ws, "pkg/f.go", "package pkg\nfunc Old() {}\n")
+	head := commitAll(t, ws, "initial")
+	svc := newTestService(t)
+	errOut := "panic: index out of range [5] with length 2\n\ngoroutine 1 [running]:\nexample.com/p/pkg.Old(0x0)\n\t" + filepath.Join(ws, "pkg/f.go") + ":2 +0x10\n"
+	rec := recordCard(t, svc, model.RecordRequest{
+		Workspace:   ws,
+		Title:       "old bug",
+		ErrorOutput: errOut,
+		Files:       []string{"pkg/f.go"},
+	})
+	stored := inspectCard(t, svc, ws, rec.ID)
+	if stored.Provenance.FixCommit != head {
+		t.Fatalf("FixCommit = %q, want HEAD %q", stored.Provenance.FixCommit, head)
+	}
+	writeFile(t, ws, "pkg/f.go", "package pkg\n// rewritten\nfunc BrandNew() {}\n")
+	commitAll(t, ws, "complete rewrite")
+
+	got := lookupStatus(t, svc, model.LookupRequest{Workspace: ws, ErrorOutput: errOut})
+	if got.Status != model.StatusFound || got.Cards[0].Match.Freshness != model.FreshnessDrifted {
+		t.Fatalf("lookup after rewrite = %+v, want drifted", got)
+	}
+	if !strings.Contains(got.Cards[0].Match.DriftReason, "pkg/f.go") {
+		t.Fatalf("drift reason = %q, want pkg/f.go", got.Cards[0].Match.DriftReason)
+	}
+}
+
+func TestWorktreeMissingFileDoesNotPoisonMainFreshness(t *testing.T) {
+	mainWS := newGitWorkspace(t)
+	writeFile(t, mainWS, "worker.py", "def run(): pass\n")
+	head := commitAll(t, mainWS, "init")
+	wtWS := filepath.Join(t.TempDir(), "wt")
+	runTestGit(t, mainWS, "worktree", "add", "-q", "-b", "diverged", wtWS)
+
+	svc := newTestService(t)
+	recordCard(t, svc, model.RecordRequest{
+		Workspace:    mainWS,
+		Title:        "worker bug",
+		ErrorPattern: "unique_wt_err_999",
+		Files:        []string{"worker.py"},
+		FixCommit:    head,
+	})
+	if err := os.Remove(filepath.Join(wtWS, "worker.py")); err != nil {
+		t.Fatalf("remove worktree file: %v", err)
+	}
+
+	wtRes := lookupStatus(t, svc, model.LookupRequest{Workspace: wtWS, ErrorOutput: "unique_wt_err_999"})
+	if wtRes.Status != model.StatusNone {
+		t.Fatalf("worktree lookup with deleted file = %+v, want none", wtRes)
+	}
+	mainRes := lookupStatus(t, svc, model.LookupRequest{Workspace: mainWS, ErrorOutput: "unique_wt_err_999"})
+	if mainRes.Status != model.StatusFound || mainRes.Cards[0].Match.Freshness != model.FreshnessFresh {
+		t.Fatalf("main lookup after worktree miss = %+v, want found and fresh", mainRes)
+	}
+}
+
+func TestPrecheckSurfacesScarBehindNewerRoutineCards(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, ws, "core.go", "package core\n")
+	svc := newTestService(t)
+
+	scar := recordCard(t, svc, model.RecordRequest{
+		Workspace:    ws,
+		Title:        "critical deadlock scar",
+		ErrorPattern: "deadlock_0",
+		Files:        []string{"core.go"},
+		DeadEnds:     []string{"do not lock A before B"},
+	})
+	for i := range 5 {
+		recordCard(t, svc, model.RecordRequest{
+			Workspace:    ws,
+			Title:        fmt.Sprintf("routine card %d", i),
+			ErrorPattern: fmt.Sprintf("routine_%d", i),
+			Files:        []string{"core.go"},
+			RootCause:    "routine cause",
+		})
+	}
+	resp, err := svc.Precheck(t.Context(), model.PrecheckRequest{Workspace: ws, Files: []string{"core.go"}, Limit: 3})
+	if err != nil {
+		t.Fatalf("Precheck: %v", err)
+	}
+	if resp.Status != model.StatusFound || len(resp.Warnings) != 1 || resp.Warnings[0].CardID != scar.ID {
+		t.Fatalf("Precheck = %+v, want scar %s surfaced", resp, scar.ID)
+	}
+}
+
+func TestStaleCardsDoNotStarveFreshCardOutOfDefaultLimit(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, ws, "pkg/s.go", "package pkg\n")
+	svc := newTestService(t)
+	for i := range 12 {
+		c := recordCard(t, svc, model.RecordRequest{
+			Workspace:    ws,
+			Title:        fmt.Sprintf("quasarflux old bug %d", i),
+			ErrorPattern: fmt.Sprintf("quasarflux error variant %d", i),
+			Files:        []string{"pkg/s.go"},
+			RootCause:    fmt.Sprintf("quasarflux failure %d", i),
+		})
+		if _, err := svc.Feedback(t.Context(), model.FeedbackRequest{Workspace: ws, CardID: c.ID, Result: model.OutcomeStale}); err != nil {
+			t.Fatalf("Feedback stale: %v", err)
+		}
+	}
+	live := recordCard(t, svc, model.RecordRequest{
+		Workspace:    ws,
+		Title:        "quasarflux live fresh card",
+		ErrorPattern: "quasarflux active failure",
+		Files:        []string{"pkg/s.go"},
+		RootCause:    "other words",
+	})
+	got := lookupStatus(t, svc, model.LookupRequest{Workspace: ws, Query: "quasarflux"})
+	if got.Status != model.StatusFound || len(got.Cards) != 1 || got.Cards[0].Card.ID != live.ID {
+		t.Fatalf("lookup = %+v, want live card %s", got, live.ID)
+	}
+}
+
+func TestSymlinkedAndMonorepoSubdirWorkspacesAnchorAndPrecheckCleanly(t *testing.T) {
+	mono := newGitWorkspace(t)
+	writeFile(t, mono, "worker.py", "def run(): pass\n")
+	writeFile(t, mono, "apps/web/src/cart.ts", "export const x = 1;\n")
+	commitAll(t, mono, "init mono")
+	sym := filepath.Join(t.TempDir(), "sym")
+	if err := os.Symlink(mono, sym); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	svc := newTestService(t)
+	symRec := recordCard(t, svc, model.RecordRequest{
+		Workspace:   sym,
+		Title:       "sym py err",
+		ErrorOutput: fmt.Sprintf("Traceback (most recent call last):\n  File %q, line 9, in run\n    int(\"x\")\nValueError: bad\n", filepath.Join(sym, "worker.py")),
+	})
+	if len(symRec.DroppedPaths) != 0 {
+		t.Fatalf("symlink record dropped_paths = %v, want empty", symRec.DroppedPaths)
+	}
+
+	subDir := filepath.Join(mono, "apps", "web")
+	subRec := recordCard(t, svc, model.RecordRequest{
+		Workspace:   subDir,
+		Title:       "web ts err",
+		ErrorOutput: "src/cart.ts(12,5): error TS2322: Type string is not assignable to number.",
+	})
+	if len(subRec.DroppedPaths) != 0 {
+		t.Fatalf("monorepo subdir record dropped_paths = %v, want empty", subRec.DroppedPaths)
+	}
+
+	recordCard(t, svc, model.RecordRequest{
+		Workspace:    mono,
+		Title:        "root anchored",
+		ErrorPattern: "cart_scar",
+		Files:        []string{"apps/web/src/cart.ts"},
+		DeadEnds:     []string{"do not mutate cart"},
+	})
+	pre, err := svc.Precheck(t.Context(), model.PrecheckRequest{Workspace: subDir, Files: []string{"src/cart.ts"}})
+	if err != nil {
+		t.Fatalf("Precheck from subdir: %v", err)
+	}
+	if pre.Status != model.StatusFound || len(pre.Warnings) != 1 || pre.Warnings[0].File != "apps/web/src/cart.ts" {
+		t.Fatalf("subdir Precheck = %+v, want found for apps/web/src/cart.ts", pre)
+	}
+}
+
+func TestFeedbackPersistsNoteAndScrubsSecretsFromNote(t *testing.T) {
+	ws := t.TempDir()
+	svc := newTestService(t)
+	rec := recordCard(t, svc, model.RecordRequest{
+		Workspace:    ws,
+		Title:        "note card",
+		ErrorPattern: "note_err",
+	})
+	if _, err := svc.Feedback(t.Context(), model.FeedbackRequest{
+		Workspace: ws,
+		CardID:    rec.ID,
+		Result:    model.OutcomeFailed,
+		Note:      "wrong root cause for v2 API (key AKIAIOSFODNN7EXAMPLE)",
+	}); err != nil {
+		t.Fatalf("Feedback: %v", err)
+	}
+	insp, err := svc.Inspect(t.Context(), model.InspectRequest{Workspace: ws, ID: rec.ID, Mode: "card"})
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if len(insp.Outcomes) != 1 || !strings.Contains(insp.Outcomes[0].Note, "wrong root cause for v2 API") || strings.Contains(insp.Outcomes[0].Note, "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("outcomes = %+v, want scrubbed persisted note", insp.Outcomes)
+	}
+}
+
+func TestReadOnlyServiceReadsExistingStoreWithoutWriting(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, ws, "a.go", "package a\n")
+	dataDir := t.TempDir()
+
+	rw := NewService(config.Default(), WithDataDir(dataDir))
+	rec := recordCard(t, rw, model.RecordRequest{
+		Workspace:    ws,
+		Title:        "ro lookup card",
+		ErrorPattern: "ro_unique_err",
+		Files:        []string{"a.go"},
+	})
+	if err := rw.Close(); err != nil {
+		t.Fatalf("rw Close: %v", err)
+	}
+
+	ro := NewService(config.Default(), WithDataDir(dataDir), WithReadOnly(true))
+	defer func() { _ = ro.Close() }()
+	got := lookupStatus(t, ro, model.LookupRequest{Workspace: ws, ErrorOutput: "ro_unique_err"})
+	if got.Status != model.StatusFound || got.Cards[0].Card.ID != rec.ID {
+		t.Fatalf("read-only lookup = %+v, want found %s", got, rec.ID)
+	}
+}

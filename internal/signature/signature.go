@@ -49,6 +49,10 @@ type Input struct {
 	PassOutput string
 	// RepoRoot is the checkout root. Absolute paths under it are masked as <repo>/; an empty value disables root masking and Go source resolution.
 	RepoRoot string
+	// RepoAliases lists alternative absolute spellings of RepoRoot (such as a symlink leading to the checkout) that should also mask to <repo>/.
+	RepoAliases []string
+	// SkipGoRaiseSite disables the fallback Go AST source walk (used on latency-critical hook paths).
+	SkipGoRaiseSite bool
 	// SourceFiles lists repository-relative Go files for source template resolution; when empty, RepoRoot is walked with bounds.
 	SourceFiles []string
 	// IrrelevantFrames adds stack-frame skip patterns to the defaults. Each entry matches a function-name prefix or a source-path substring.
@@ -81,7 +85,7 @@ type Extracted struct {
 
 // Extract derives the fingerprints, anchors, and normalized signature lines for one failing run.
 func Extract(in Input) Extracted {
-	m := newMasker(in.RepoRoot)
+	m := newMasker(in.RepoRoot, in.RepoAliases...)
 	sk := newSkipper(in.IrrelevantFrames)
 	cur := analyze(in.RawOutput, m, sk)
 
@@ -104,7 +108,7 @@ func Extract(in Input) Extracted {
 	}
 	files, symbols, raise := cur.anchors()
 	pattern := errorPattern(cur, sig)
-	if raise == "" && in.RepoRoot != "" && pattern != "" {
+	if !in.SkipGoRaiseSite && raise == "" && in.RepoRoot != "" && pattern != "" && allowsGoRaiseSite(cur.category, pattern) {
 		if file, symbol, _, ok := resolveGoRaiseSite(in.RepoRoot, in.SourceFiles, pattern); ok {
 			raise = raiseSite(file, symbol)
 			files = appendCapped(files, file, maxFiles)

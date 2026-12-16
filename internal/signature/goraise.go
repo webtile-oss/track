@@ -21,8 +21,8 @@ const (
 	maxGoSourceFiles = 2000
 	// maxGoSourceBytes skips Go files larger than this size.
 	maxGoSourceBytes = 512 << 10
-	// minTemplateLiteral requires a format string to contain at least this many non-space literal characters, so verb-only formats cannot match everything.
-	minTemplateLiteral = 4
+	// minTemplateLiteral requires a format string to contain at least this many non-space literal characters, so short generic formats like "error: %s" cannot match unrelated failures.
+	minTemplateLiteral = 12
 )
 
 // reFormatVerb matches a printf verb or an escaped percent sign.
@@ -35,6 +35,30 @@ type goTemplate struct {
 	format  string
 	literal int
 	pattern *regexp.Regexp
+}
+
+// nonGoErrorPrefixes are external CLI tool headers whose errors never originate from Go source format templates.
+var nonGoErrorPrefixes = []string{
+	"psql:", "pg_dump:", "mysql:", "sqlite3:",
+	"npm ", "yarn ", "pnpm ", "bun ", "node:",
+	"git:", "fatal:", "docker:", "kubectl:",
+	"cargo ", "rustc:", "python", "pip ", "pytest",
+}
+
+// allowsGoRaiseSite reports whether category and errorLine plausibly came from a Go runtime or binary rather than an
+// unrelated external tool or non-Go runtime.
+func allowsGoRaiseSite(category, errorLine string) bool {
+	switch category {
+	case CategoryRuntimeException, CategoryToolFinding:
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(errorLine))
+	for _, prefix := range nonGoErrorPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return false
+		}
+	}
+	return true
 }
 
 // ResolveGoRaiseSite maps one runtime error line back to the Go source site whose format string

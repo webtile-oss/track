@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -136,10 +137,31 @@ func writeJSONResult(stdout, stderr io.Writer, v any) int {
 	return exitOK
 }
 
-// reportError prints err on stderr as a webtile-track diagnostic and returns exitFailure.
+// reportError prints err on stderr as a webtile-track diagnostic and returns exitFailure. When err indicates a
+// sandbox permission or read-only filesystem restriction (EPERM/EROFS/SQLITE_READONLY), an actionable hint directs
+// the caller to the MCP tools (which run outside the sandbox) or --standalone for read-only queries.
 func reportError(stderr io.Writer, err error) int {
 	_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+	if isSandboxWriteOrSocketErr(err) {
+		_, _ = fmt.Fprintf(stderr, "hint: inside a restricted sandbox, use the %s MCP tools (which run outside the sandbox) or pass --standalone for read-only queries\n", brand.BinaryName)
+	}
 	return exitFailure
+}
+
+// isSandboxWriteOrSocketErr reports whether err looks like an EPERM, EROFS, or read-only SQLite failure typical of
+// sandboxed agent shells (Linux bwrap/seccomp or macOS Seatbelt).
+func isSandboxWriteOrSocketErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "operation not permitted") ||
+		strings.Contains(msg, "read-only file system") ||
+		strings.Contains(msg, "readonly database") ||
+		strings.Contains(msg, "permission denied")
 }
 
 // usageError prints err on stderr as a webtile-track diagnostic and returns exitUsage.

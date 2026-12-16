@@ -20,6 +20,9 @@ func defaultDeps() cli.Deps {
 		NewLocalBackend: func(cfg config.Config) (model.Backend, error) {
 			return engine.NewService(cfg), nil
 		},
+		NewReadOnlyLocalBackend: func(cfg config.Config) (model.Backend, error) {
+			return engine.NewService(cfg, engine.WithReadOnly(true)), nil
+		},
 		RunEval: eval.Run,
 	}
 }

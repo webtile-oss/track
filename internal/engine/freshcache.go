@@ -13,6 +13,7 @@ import (
 
 	"github.com/webtile-oss/track/internal/freshness"
 	"github.com/webtile-oss/track/internal/model"
+	"github.com/webtile-oss/track/internal/repoid"
 )
 
 // Freshness cache bounds. A verdict stays valid for freshnessTTL, so an uncommitted edit can take up to that long
@@ -95,25 +96,34 @@ func (c *verdictCache) makeRoomLocked(now time.Time) {
 	}
 }
 
-// repoHead returns the commit that HEAD names in root, or "" when root is not a git work tree with a commit. The
-// result is not cached here: verdictKey includes it, so a new commit never reuses an older verdict.
-func (s *Service) repoHead(ctx context.Context, root string) string {
-	out, err := freshness.RunGit(ctx, root, s.cfg.GitTimeout, headOutputBytes, "rev-parse", "--verify", "--quiet", "HEAD")
+// repoHead returns the commit that HEAD names in ident, or "" when ident is not a git work tree with a commit.
+// It reads .git/HEAD and ref files directly in Go first so hook calls never pay a git subprocess fork, falling back
+// to git rev-parse only for layouts the file reader does not handle.
+func (s *Service) repoHead(ctx context.Context, ident repoid.Identity) string {
+	if !ident.IsGit {
+		return ""
+	}
+	if ident.GitDir != "" && ident.CommonDir != "" {
+		if sha, ok := repoid.ReadHead(ident.GitDir, ident.CommonDir); ok {
+			return sha
+		}
+	}
+	out, err := freshness.RunGit(ctx, ident.Root, s.cfg.GitTimeout, headOutputBytes, "rev-parse", "--verify", "--quiet", "HEAD")
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
 }
 
-// freshnessOf returns the freshness verdict of card, reusing a cached verdict for the same repository root, head,
-// fix commit, and inputs. A verdict is computed by the checker and cached unless ctx has ended.
-func (s *Service) freshnessOf(ctx context.Context, root, head string, card model.Card, anchors []model.Anchor) (model.Freshness, string) {
-	key := verdictKey{root: root, head: head, fix: card.Provenance.FixCommit, inputs: freshnessInputs(card, anchors)}
+// freshnessOf returns the freshness verdict of card for ident, reusing a cached verdict for the same repository root,
+// head, fix commit, and inputs. Passing head directly to CheckCardAt avoids spawning git rev-parse.
+func (s *Service) freshnessOf(ctx context.Context, ident repoid.Identity, head string, card model.Card, anchors []model.Anchor) (model.Freshness, string) {
+	key := verdictKey{root: ident.Root, head: head, fix: card.Provenance.FixCommit, inputs: freshnessInputs(card, anchors)}
 	now := s.now()
 	if v, ok := s.verdicts.get(key, now); ok {
 		return v.fresh, v.reason
 	}
-	fresh, reason := s.checker.CheckCard(ctx, root, card, anchors)
+	fresh, reason := s.checker.CheckCardAt(ctx, ident.Root, head, ident.IsGit && head != "", card, anchors)
 	if ctx.Err() == nil {
 		s.verdicts.put(key, cachedVerdict{fresh: fresh, reason: reason, at: now})
 	}

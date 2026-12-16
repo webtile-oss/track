@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/webtile-oss/track/internal/brand"
 	"github.com/webtile-oss/track/internal/config"
+	"github.com/webtile-oss/track/internal/daemon"
 	"github.com/webtile-oss/track/internal/model"
 	"github.com/webtile-oss/track/internal/safety"
 )
@@ -224,16 +226,9 @@ func runHook(ctx context.Context, args []string, e runEnv) int {
 
 	hookCtx, cancel := context.WithTimeout(ctx, cfg.HookTimeout)
 	defer cancel()
-	b, done, err := connectBackend(hookCtx, cf.resolve(fs, e.getenv), cfg, e)
-	if err != nil {
-		if harnessName == "agy" {
-			writeAgyEmptyFallback(e.stdout, payload.phase)
-		}
-		return exitOK
-	}
-	defer func() { _ = done() }()
-
-	resp, err := b.HandleHookEvent(hookCtx, payload.request(ws))
+	settings := cf.resolve(fs, e.getenv)
+	req := payload.request(ws)
+	resp, err := sendHookEvent(hookCtx, settings, cfg, e, req)
 	if err != nil {
 		if harnessName == "agy" {
 			writeAgyEmptyFallback(e.stdout, payload.phase)
@@ -242,6 +237,29 @@ func runHook(ctx context.Context, args []string, e runEnv) int {
 	}
 	_ = writeHookResponse(e.stdout, e.getenv, harnessName, payload.phase, payload.event, payload.sessionID, resp)
 	return exitOK
+}
+
+// sendHookEvent dispatches req to the backend. When a Unix daemon socket already exists on disk, it skips the
+// preflight /healthz dial and posts directly to save a round trip, falling back to EnsureRunning if the socket is
+// stale or unreachable.
+func sendHookEvent(ctx context.Context, s connectSettings, cfg config.Config, e runEnv, req model.HookEventRequest) (*model.HookEventResponse, error) {
+	if !s.standalone && s.socket != "" {
+		if info, err := os.Stat(s.socket); err == nil && info.Mode()&os.ModeSocket != 0 {
+			if c, err := daemon.NewClient(daemon.ClientOptions{SocketPath: s.socket, AuthToken: s.authToken}); err == nil {
+				resp, callErr := c.HandleHookEvent(ctx, req)
+				_ = c.Close()
+				if callErr == nil || !errors.Is(callErr, daemon.ErrDaemonUnreachable) {
+					return resp, callErr
+				}
+			}
+		}
+	}
+	b, done, err := connectBackend(ctx, s, cfg, e)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = done() }()
+	return b.HandleHookEvent(ctx, req)
 }
 
 // hookDiagnostic reports a hook-level problem on stderr and returns exitOK, because a hook never exits non-zero.
@@ -1129,26 +1147,38 @@ func hookContext(resp *model.HookEventResponse) string {
 // Hook frame: every backend message the agent receives is framed as untrusted, advisory data. The tag and attributes
 // match the cards that safety.FormatUntrustedCard renders.
 const (
-	hookFrameName  = "untrusted_pattern_card"
-	hookFrameOpen  = `<untrusted_pattern_card advisory="true" executed_by_server="false">`
-	hookFrameClose = "</untrusted_pattern_card>"
+	hookFrameName      = "untrusted_pattern_card"
+	hookFrameOpen      = `<untrusted_pattern_card advisory="true" executed_by_server="false">`
+	hookFrameClose     = "</untrusted_pattern_card>"
+	precheckFrameName  = "webtile_track_precheck"
+	precheckFrameClose = "</webtile_track_precheck>"
 )
 
-// frameTagPattern matches the frame tag in either direction and in any letter case, so that no spelling of it can
-// close the frame early.
-var frameTagPattern = regexp.MustCompile(`(?i)<(/?` + hookFrameName + `)`)
+// frameTagPattern matches the untrusted_pattern_card or webtile_track_precheck tag in either direction and in any
+// letter case, so that no spelling of it can close the frame early or double-wrap a precheck warning.
+var (
+	frameTagPattern    = regexp.MustCompile(`(?i)<(/?` + hookFrameName + `)`)
+	precheckTagPattern = regexp.MustCompile(`(?i)<(/?` + precheckFrameName + `)`)
+)
 
 // frameHookMessage returns msg inside one client-owned untrusted frame. Even if the backend already returned an
-// <untrusted_pattern_card ...> envelope, the opening tag is discarded and replaced with hookFrameOpen so a
-// spoofed responder can never inject attacker-chosen attributes such as advisory="false".
+// <untrusted_pattern_card ...> or <webtile_track_precheck ...> envelope, the opening tag is discarded and replaced
+// with hookFrameOpen so a spoofed responder can never inject attacker-chosen attributes such as advisory="false" and
+// precheck warnings are never double-wrapped.
 func frameHookMessage(msg string) string {
 	body := msg
-	if isCompleteHookFrame(msg) {
+	switch {
+	case isCompleteHookFrame(msg):
 		if gt := strings.IndexByte(msg, '>'); gt > 0 {
 			body = strings.TrimSpace(strings.TrimSuffix(msg[gt+1:], hookFrameClose))
 		}
+	case isCompletePrecheckFrame(msg):
+		if gt := strings.IndexByte(msg, '>'); gt > 0 {
+			body = strings.TrimSpace(strings.TrimSuffix(msg[gt+1:], precheckFrameClose))
+		}
 	}
 	body = frameTagPattern.ReplaceAllString(body, "&lt;$1")
+	body = precheckTagPattern.ReplaceAllString(body, "&lt;$1")
 	return hookFrameOpen + "\n" + body + "\n" + hookFrameClose
 }
 
@@ -1157,6 +1187,12 @@ func frameHookMessage(msg string) string {
 func isCompleteHookFrame(msg string) bool {
 	return strings.HasPrefix(msg, "<"+hookFrameName) && strings.HasSuffix(msg, hookFrameClose) &&
 		len(frameTagPattern.FindAllString(msg, -1)) == 2
+}
+
+// isCompletePrecheckFrame reports whether msg is exactly one precheck frame from the backend.
+func isCompletePrecheckFrame(msg string) bool {
+	return strings.HasPrefix(msg, "<"+precheckFrameName) && strings.HasSuffix(msg, precheckFrameClose) &&
+		len(precheckTagPattern.FindAllString(msg, -1)) == 2
 }
 
 // capCard keeps at most maxLines lines of one untrusted frame. The last line holds the closing frame tag, which is always

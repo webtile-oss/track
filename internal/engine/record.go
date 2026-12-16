@@ -15,6 +15,7 @@ import (
 
 	"github.com/webtile-oss/track/internal/freshness"
 	"github.com/webtile-oss/track/internal/model"
+	"github.com/webtile-oss/track/internal/repoid"
 	"github.com/webtile-oss/track/internal/safety"
 	"github.com/webtile-oss/track/internal/signature"
 	"github.com/webtile-oss/track/internal/terr"
@@ -46,7 +47,7 @@ func (s *Service) Record(ctx context.Context, req model.RecordRequest) (*model.R
 	if strings.TrimSpace(text) == "" {
 		text = req.ErrorPattern
 	}
-	return s.record(ctx, l, req, extractSignature(text, "", l.ident.Root))
+	return s.record(ctx, l, req, extractSignature(text, "", l.ident, false))
 }
 
 // record runs the grounding gate for req with sig already extracted. The hook path reuses it with the signature of
@@ -67,12 +68,17 @@ func (s *Service) record(ctx context.Context, l *lease, req model.RecordRequest,
 		return nil, err
 	}
 
-	kept, dropped, redactions := verifyFiles(l.ident.Root, firstNonEmpty(req.Files, sig.Files))
+	kept, dropped, redactions := verifyFiles(l.ident, firstNonEmpty(req.Files, sig.Files))
 	files := make([]string, 0, len(kept))
 	anchors := make([]model.Anchor, 0, len(kept))
 	for _, f := range kept {
 		files = append(files, f.path)
 		anchors = append(anchors, model.Anchor{CardID: id, Role: model.AnchorFix, Path: f.path, LineHash: f.hash})
+	}
+
+	fixCommit := strings.TrimSpace(req.FixCommit)
+	if fixCommit == "" && l.ident.IsGit {
+		fixCommit = s.repoHead(ctx, l.ident)
 	}
 
 	card := model.Card{
@@ -96,7 +102,7 @@ func (s *Service) record(ctx context.Context, l *lease, req model.RecordRequest,
 		Verify:      model.Verify{Repro: req.VerifyRepro, Confirm: req.VerifyConfirm},
 		BlastRadius: req.BlastRadius,
 		Provenance: model.Provenance{
-			FixCommit:      strings.TrimSpace(req.FixCommit),
+			FixCommit:      fixCommit,
 			InducingCommit: strings.TrimSpace(req.InducingCommit),
 			PatchID:        strings.TrimSpace(req.PatchID),
 			Freshness:      model.FreshnessFresh,
@@ -175,11 +181,12 @@ func defaultTier(source model.Source) model.Tier {
 	}
 }
 
-// verifyFiles keeps the files that name existing regular files inside root and drops the rest. Each kept file gets
-// its content hash at record time. Paths that contain secrets are dropped rather than rewritten, because a rewritten
-// path would name no file. Duplicates are merged silently.
-func verifyFiles(root string, files []string) ([]anchorFile, []string, int) {
-	dir, err := os.OpenRoot(root)
+// verifyFiles keeps the files that name existing regular files inside ident.Root (resolving relative paths
+// against ident.Dir first) and drops the rest. Each kept file gets its content hash at record time. Paths that
+// contain secrets are dropped rather than rewritten, because a rewritten path would name no file. Duplicates are
+// merged silently.
+func verifyFiles(ident repoid.Identity, files []string) ([]anchorFile, []string, int) {
+	dir, err := os.OpenRoot(ident.Root)
 	if err != nil {
 		return nil, files, 0
 	}
@@ -190,7 +197,7 @@ func verifyFiles(root string, files []string) ([]anchorFile, []string, int) {
 	redactions := 0
 	seen := make(map[string]struct{})
 	for _, raw := range files {
-		rel, ok := repoRelative(root, raw)
+		rel, ok := repoRelativeFor(ident, raw)
 		if !ok {
 			dropped = append(dropped, raw)
 			continue
@@ -211,7 +218,7 @@ func verifyFiles(root string, files []string) ([]anchorFile, []string, int) {
 		}
 		kept = append(kept, anchorFile{
 			path: rel,
-			hash: freshness.ContentHash(filepath.Join(root, filepath.FromSlash(rel))),
+			hash: freshness.ContentHash(filepath.Join(ident.Root, filepath.FromSlash(rel))),
 		})
 	}
 	return kept, dropped, redactions

@@ -39,6 +39,9 @@ type Deps struct {
 	// NewLocalBackend opens an in-process Backend for cfg. It serves --standalone commands and the daemon that
 	// serve runs. Nil reports the local engine as unavailable.
 	NewLocalBackend func(cfg config.Config) (model.Backend, error)
+	// NewReadOnlyLocalBackend opens an in-process read-only Backend for read-only --standalone commands so they
+	// succeed inside sandboxes where the store directory is read-only. Nil falls back to NewLocalBackend.
+	NewReadOnlyLocalBackend func(cfg config.Config) (model.Backend, error)
 	// RunEval runs the reproducible evaluation harness for workspace and writes its report to stdout. Nil reports
 	// eval as unavailable.
 	RunEval func(ctx context.Context, workspace string, jsonOut bool, stdout, stderr io.Writer) error

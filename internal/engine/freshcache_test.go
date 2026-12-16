@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/webtile-oss/track/internal/model"
+	"github.com/webtile-oss/track/internal/repoid"
 )
 
 func TestVerdictCacheExpiresEntriesAfterTheTTL(t *testing.T) {
@@ -77,8 +78,12 @@ func TestRepoHeadNamesTheCommitInAGitRepository(t *testing.T) {
 	ws := newGitWorkspace(t)
 	writeFile(t, ws, "pkg/head.go", "package pkg\n")
 	head := commitAll(t, ws, "head commit")
+	ident, err := repoid.Resolve(t.Context(), ws)
+	if err != nil {
+		t.Fatalf("repoid.Resolve: %v", err)
+	}
 	svc := newTestService(t)
-	if got := svc.repoHead(t.Context(), ws); got != head {
+	if got := svc.repoHead(t.Context(), ident); got != head {
 		t.Fatalf("repoHead = %q, want %q", got, head)
 	}
 }

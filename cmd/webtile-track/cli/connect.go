@@ -142,11 +142,21 @@ func (s connectSettings) clientFor(ep daemon.Endpoint) (*daemon.Client, error) {
 // connectBackend returns the backend a command should use: the in-process engine for --standalone, otherwise the
 // shared daemon, started on demand. The returned cleanup closes the backend.
 func connectBackend(ctx context.Context, s connectSettings, cfg config.Config, e runEnv) (model.Backend, func() error, error) {
+	return connectBackendMode(ctx, s, cfg, e, false)
+}
+
+// connectBackendMode connects like connectBackend, opening an existing local store read-only when readOnly is true
+// and running in --standalone mode.
+func connectBackendMode(ctx context.Context, s connectSettings, cfg config.Config, e runEnv, readOnly bool) (model.Backend, func() error, error) {
 	if s.standalone {
-		if e.deps.NewLocalBackend == nil {
+		ctor := e.deps.NewLocalBackend
+		if readOnly && e.deps.NewReadOnlyLocalBackend != nil {
+			ctor = e.deps.NewReadOnlyLocalBackend
+		}
+		if ctor == nil {
 			return nil, nil, errLocalEngineUnavailable
 		}
-		b, err := e.deps.NewLocalBackend(cfg)
+		b, err := ctor(cfg)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open local store: %w", err)
 		}
@@ -166,11 +176,21 @@ func connectBackend(ctx context.Context, s connectSettings, cfg config.Config, e
 // openBackend loads the configuration, resolves cf, and connects. On failure it reports the problem on stderr and
 // returns the exit code to return; the backend is nil then.
 func openBackend(ctx context.Context, e runEnv, cf *connectFlags, fs *flag.FlagSet) (model.Backend, func() error, int) {
+	return openBackendMode(ctx, e, cf, fs, false)
+}
+
+// openReadOnlyBackend is openBackend for commands that only read from the store (lookup, precheck, inspect, status,
+// export), so --standalone works inside read-only sandboxes.
+func openReadOnlyBackend(ctx context.Context, e runEnv, cf *connectFlags, fs *flag.FlagSet) (model.Backend, func() error, int) {
+	return openBackendMode(ctx, e, cf, fs, true)
+}
+
+func openBackendMode(ctx context.Context, e runEnv, cf *connectFlags, fs *flag.FlagSet, readOnly bool) (model.Backend, func() error, int) {
 	cfg, code, ok := loadConfig(e)
 	if !ok {
 		return nil, nil, code
 	}
-	b, done, err := connectBackend(ctx, cf.resolve(fs, e.getenv), cfg, e)
+	b, done, err := connectBackendMode(ctx, cf.resolve(fs, e.getenv), cfg, e, readOnly)
 	if err != nil {
 		return nil, nil, reportError(e.stderr, err)
 	}

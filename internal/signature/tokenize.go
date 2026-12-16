@@ -25,7 +25,7 @@ func Tokenize(text string) []string {
 	var out []string
 	seen := make(map[string]struct{})
 	add := func(tok string) {
-		if len(tok) < 2 || isAllDigits(tok) {
+		if len(tok) < 2 || isAllDigits(tok) || tok == "redacted" {
 			return
 		}
 		if _, dup := seen[tok]; dup {

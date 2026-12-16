@@ -54,6 +54,12 @@ func FormatUntrustedCard(rc model.RetrievedCard) string {
 	return b.String()
 }
 
+// EscapeUntrustedText collapses line breaks into spaces and escapes "<" as "&lt;", so untrusted card text
+// cannot start a forged line or close/open XML-style framing tags in plain-text output.
+func EscapeUntrustedText(s string) string {
+	return frameText(s)
+}
+
 // frameText collapses line breaks into spaces and escapes "<", so that card content can neither start a
 // new line inside the frame nor form a tag. Escaping "<" also neutralizes the closing frame tag, in any case.
 func frameText(s string) string {

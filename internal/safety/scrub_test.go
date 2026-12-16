@@ -138,12 +138,26 @@ func TestScrubTextLeavesBenignTextUnchanged(t *testing.T) {
 		"token = os.Getenv(\"CI_TOKEN\") is read at startup",
 		"the keyboard layout is us",
 		"Basic configuration is loaded from defaults",
+		"KeyError: 'tenant_id'",
+		"TokenError: 'expired_session'",
+		"SecretError: 'missing_vault_path'",
+		"PasswordException: 'complexity_check_failed'",
+		"InvalidKeyWarning: 'duplicate_header_name'",
+		"SecretViolation: 'rotation_policy_missed'",
 	}
 	for _, text := range benign {
 		got, n := ScrubText(text)
 		if n != 0 || got != text {
 			t.Fatalf("ScrubText(%q) = (%q, %d), want unchanged with count 0", text, got, n)
 		}
+	}
+}
+
+func TestScrubTextStillRedactsRealSecretInsideExceptionMessage(t *testing.T) {
+	input := "KeyError: 'AKIAIOSFODNN7EXAMPLE'" //nolint:gosec // G101: fake example secret used as a redaction fixture
+	got, n := ScrubText(input)
+	if n != 1 || got != "KeyError: '[REDACTED]'" {
+		t.Fatalf("ScrubText(%q) = (%q, %d), want redacted AWS key", input, got, n)
 	}
 }
 

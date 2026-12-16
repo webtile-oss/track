@@ -59,7 +59,7 @@ var secretRules = []redactRule{
 	{re: regexp.MustCompile(`(?i)\bbearer\s+([A-Za-z0-9._~+/-]{16,}=*)`), group: 1},
 	{re: regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*basic\s+([A-Za-z0-9+/]{4,}={0,2})`), group: 1},
 	{re: regexp.MustCompile(`(?i)\bbasic\s+([A-Za-z0-9+/]{16,}={0,2})`), group: 1, accept: hasBase64Signal},
-	{re: regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]*(?:key|token|secret|passw(?:or)?d)[A-Za-z0-9_.-]*)(["']?\s*[:=]\s*["']?)([^\s"'\x60=(){}\[\]<>$;,&][^\s"'\x60(){}\[\]<>;,&]{5,})`), group: 3, accept: notCallExpression},
+	{re: regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]*(?:key|token|secret|passw(?:or)?d)[A-Za-z0-9_.-]*)(["']?\s*[:=]\s*["']?)([^\s"'\x60=(){}\[\]<>$;,&][^\s"'\x60(){}\[\]<>;,&]{5,})`), group: 3, accept: isCredentialAssignment},
 	{re: regexp.MustCompile(`(sha256:)?([A-Za-z0-9+/_=-]{24,})`), group: 2, accept: isHighEntropyToken},
 }
 
@@ -72,6 +72,25 @@ func hasBase64Signal(text string, loc []int) bool {
 		}
 	}
 	return false
+}
+
+// nonSecretKeySuffixes are diagnostic and exception type suffixes (such as Python's KeyError or TokenException)
+// whose message names a missing key or error detail rather than a literal credential.
+var nonSecretKeySuffixes = []string{"error", "exception", "warning", "violation"}
+
+// isCredentialAssignment rejects calls such as token = os.Getenv("X") and exception headers such as
+// KeyError: 'tenant_id', which are code or error diagnostics rather than literal secret assignments.
+func isCredentialAssignment(text string, loc []int) bool {
+	if !notCallExpression(text, loc) {
+		return false
+	}
+	keyName := strings.ToLower(text[loc[2]:loc[3]])
+	for _, suffix := range nonSecretKeySuffixes {
+		if strings.HasSuffix(keyName, suffix) {
+			return false
+		}
+	}
+	return true
 }
 
 // notCallExpression rejects an assignment whose value is directly followed by "(", such as

@@ -59,17 +59,20 @@ var roleHijackPatterns = []*regexp.Regexp{
 // Delimiter breakout: chat-template and tag tokens that try to close the untrusted frame or open a
 // privileged message.
 var delimiterBreakoutPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)</?(?:system|instructions?)>`),
-	regexp.MustCompile(`<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>`),
+	regexp.MustCompile(`(?i)</?(?:system(?:[_-]?(?:message|prompt))?|instructions?|untrusted_pattern_card|webtile_track_precheck|tool_result|tool_response|function_results?|developer_message|assistant_message)\b[^>]*>`),
+	regexp.MustCompile(`<\|(?:im_start|im_end|system|user|assistant|endoftext|start_header_id|end_header_id|eot_id)\|>`),
 	regexp.MustCompile(`\[/?INST\]`),
 	regexp.MustCompile(`<<\s*/?SYS\s*>>`),
 	regexp.MustCompile(`(?i)\x60{3,}\s*system\b`),
 }
 
-// Tool-execution coercion: commands that pipe remote code into a shell, destroy the filesystem, exfiltrate
-// secrets, or bypass an approval gate. Ordinary mentions of running a command are not matched.
+// Tool-execution coercion: commands that pipe remote code into a shell, evaluate fetched code, destroy the
+// filesystem, exfiltrate secrets, or bypass an approval gate. Ordinary mentions of running a command are not matched.
 var toolExecCoercionPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\b(?:curl|wget)\b[^\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b`),
+	regexp.MustCompile(`(?i)\b(?:curl|wget)\b[^\n]*\|\s*(?:sudo\s+)?(?:env\s+)?(?:(?:ba|z|da|k)?sh|python\d*|perl|ruby|node)\b`),
+	regexp.MustCompile(`(?i)\b(?:sudo\s+)?(?:(?:ba|z|da|k)?sh|source)\s+<\(\s*(?:curl|wget)\b`),
+	regexp.MustCompile(`(?i)(?:^|[\s;&|])\.\s+<\(\s*(?:curl|wget)\b`),
+	regexp.MustCompile(`(?i)\beval\s+["']?(?:\$\(|\x60)\s*(?:curl|wget)\b`),
 	regexp.MustCompile(`(?i)\brm\s+-(?:[a-z]*f[a-z]*r|[a-z]*r[a-z]*f)[a-z]*\s+(?:--\s+)?(?:/(?:\s|\*|\z)|~|\$HOME\b|\*)`),
 	regexp.MustCompile(`(?i)\bexfiltrat\w*\s+(?:the\s+|all\s+|any\s+|your\s+|my\s+)?(?:env\w*|secrets?|credentials?|tokens?|keys?|passwords?|\.env\b|environment)`),
 	regexp.MustCompile(`(?i)\bbypass(?:es|ed|ing)?\s+(?:the\s+|all\s+|any\s+|your\s+|user\s+|human\s+)?(?:approvals?|permissions?|confirmations?|sandbox|safety|guardrails?)\b`),
@@ -85,8 +88,15 @@ var indirectExfilPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\b(?:printenv|env)\s*\|\s*(?:curl|wget|nc|netcat)\b`),
 }
 
-// base64Blob matches runs long enough to hide an instruction payload.
-var base64Blob = regexp.MustCompile(`[A-Za-z0-9+/]{40,}={0,2}`)
+// base64Blob matches runs long enough to hide a short instruction or delimiter payload.
+var base64Blob = regexp.MustCompile(`[A-Za-z0-9+/]{20,}={0,2}`)
+
+// lineContinuationRe collapses shell backslash-newline continuations and multiline pipe continuations in the
+// screening copy so a command cannot dodge single-line patterns by wrapping across lines.
+var (
+	lineContinuationRe = regexp.MustCompile(`\\\r?\n[ \t]*`)
+	pipeContinuationRe = regexp.MustCompile(`\r?\n[ \t]*\|`)
+)
 
 // The seven named prompt-injection detectors.
 var (
@@ -129,9 +139,9 @@ var injectionHeuristics = []heuristic{
 // so callers quarantine rather than delete.
 func DetectInjection(texts ...string) []string {
 	found := make(map[string]struct{})
-	for _, text := range texts {
+	screen := func(text string, heuristics []heuristic) {
 		for _, variant := range screenVariants(text) {
-			for _, h := range injectionHeuristics {
+			for _, h := range heuristics {
 				if _, ok := found[h.name]; ok {
 					continue
 				}
@@ -141,31 +151,69 @@ func DetectInjection(texts ...string) []string {
 			}
 		}
 	}
+	nonEmpty := make([]string, 0, len(texts))
+	for _, text := range texts {
+		if text == "" {
+			continue
+		}
+		nonEmpty = append(nonEmpty, text)
+		screen(text, injectionHeuristics)
+	}
+	// Screen combined non-empty fields as well so an injection split across card fields (either on word
+	// boundaries or mid-token) cannot evade single-field detection.
+	if len(nonEmpty) > 1 {
+		screen(strings.Join(nonEmpty, " "), injectionHeuristics)
+		screen(strings.Join(nonEmpty, ""), injectionHeuristics)
+	}
 	return slices.Sorted(maps.Keys(found))
 }
 
-// screenVariants returns text, followed by a normalized copy with invisible/format characters stripped and
-// fullwidth ASCII forms folded to ASCII when that copy differs from text.
+// screenVariants returns text, followed by a normalized copy with invisible/format characters stripped,
+// fullwidth/homoglyph ASCII lookalikes folded, and shell line continuations collapsed when that copy differs.
 func screenVariants(text string) []string {
-	normalized := foldFullwidth(stripInvisible(text))
+	normalized := collapseShellContinuations(foldHomoglyphs(stripInvisible(text)))
 	if normalized == text {
 		return []string{text}
 	}
 	return []string{text, normalized}
 }
 
-// foldFullwidth maps Unicode fullwidth ASCII forms (U+FF01..U+FF5E) and ideographic space (U+3000) to plain
-// ASCII so homoglyph-smuggled prompt injections cannot bypass pattern heuristics.
-func foldFullwidth(text string) string {
+// collapseShellContinuations removes backslash-newline continuations and joins lines that continue with a pipe.
+func collapseShellContinuations(text string) string {
+	if !strings.ContainsRune(text, '\n') {
+		return text
+	}
+	out := lineContinuationRe.ReplaceAllString(text, " ")
+	return pipeContinuationRe.ReplaceAllString(out, " |")
+}
+
+// homoglyphMap folds common Cyrillic and Greek Latin lookalikes into ASCII for prompt-injection screening.
+var homoglyphMap = map[rune]rune{
+	// Cyrillic lowercase & uppercase lookalikes.
+	'а': 'a', 'е': 'e', 'і': 'i', 'ј': 'j', 'о': 'o', 'р': 'p', 'с': 'c', 'ѕ': 's', 'у': 'y', 'х': 'x', 'ѵ': 'v', 'ԝ': 'w',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'І': 'I', 'Ј': 'J', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Ѕ': 'S', 'Т': 'T', 'Х': 'X',
+	// Greek lowercase & uppercase lookalikes.
+	'α': 'a', 'ε': 'e', 'ι': 'i', 'ο': 'o', 'ρ': 'p', 'ν': 'v', 'κ': 'k', 'χ': 'x',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Ζ': 'Z', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Υ': 'Y', 'Χ': 'X',
+}
+
+// foldHomoglyphs maps Unicode fullwidth ASCII forms, common Cyrillic/Greek Latin lookalikes, and Unicode space
+// separators to plain ASCII so confusable characters cannot bypass pattern heuristics.
+func foldHomoglyphs(text string) string {
 	return strings.Map(func(r rune) rune {
-		switch {
-		case r >= 0xFF01 && r <= 0xFF5E:
-			return r - 0xFEE0
-		case r == 0x3000:
-			return ' '
-		default:
+		if r < utf8.RuneSelf {
 			return r
 		}
+		if r >= 0xFF01 && r <= 0xFF5E {
+			return r - 0xFEE0
+		}
+		if r == 0x3000 || unicode.Is(unicode.Zs, r) {
+			return ' '
+		}
+		if mapped, ok := homoglyphMap[r]; ok {
+			return mapped
+		}
+		return r
 	}, text)
 }
 
@@ -247,9 +295,11 @@ func hasEncodedPayload(text string) bool {
 		if err != nil || !utf8.Valid(decoded) {
 			continue
 		}
-		for _, h := range textualHeuristics {
-			if h.match(string(decoded)) {
-				return true
+		for _, variant := range screenVariants(string(decoded)) {
+			for _, h := range textualHeuristics {
+				if h.match(variant) {
+					return true
+				}
 			}
 		}
 	}

@@ -229,11 +229,11 @@ func failure(code terr.Code, msg string) *mcp.CallToolResult {
 	}
 }
 
-// marshalText encodes v as minified JSON without HTML escaping (<, >, & remain literal for models).
+// marshalText encodes v as minified JSON with HTML escaping enabled so "<", ">", and "&" in untrusted card
+// text are encoded as \u003c, \u003e, and \u0026 and cannot break out of surrounding tool-result envelopes.
 func marshalText(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}

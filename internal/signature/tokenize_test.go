@@ -21,6 +21,7 @@ func TestTokenizeExpandsIdentifiersAndPaths(t *testing.T) {
 		{"dotted identifier", "foo.Bar", []string{"foo.bar", "foo", "bar"}},
 		{"error codes stay whole", "TS6305 and e0382", []string{"ts6305", "and", "e0382"}},
 		{"digits alone are dropped", "line 12 42", []string{"line"}},
+		{"redaction placeholder is dropped", "KeyError: '[REDACTED]' redacted", []string{"keyerror", "key", "error"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

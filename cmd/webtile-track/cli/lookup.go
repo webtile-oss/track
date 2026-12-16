@@ -119,19 +119,24 @@ func runPrecheck(ctx context.Context, args []string, e runEnv) int {
 	return exitOK
 }
 
-// writePrecheckText prints the verdict and each warning. Warning text is advisory data, so the header says so.
+// writePrecheckText prints the verdict and each warning. Warning text is untrusted advisory data, so every
+// rendered field collapses line breaks and escapes "<" to prevent tag breakout.
 func writePrecheckText(w io.Writer, resp *model.PrecheckResponse) {
 	_, _ = fmt.Fprintf(w, "status: %s (advisory, untrusted data: verify against the live code)\n", resp.Status)
 	for _, warn := range resp.Warnings {
-		_, _ = fmt.Fprintf(w, "%s: %s [%s, %s] card %s\n", warn.File, warn.Title, warn.Tier, warn.Freshness, warn.CardID)
+		_, _ = fmt.Fprintf(w, "%s: %s [%s, %s] card %s\n",
+			safety.EscapeUntrustedText(warn.File),
+			safety.EscapeUntrustedText(warn.Title),
+			warn.Tier, warn.Freshness,
+			safety.EscapeUntrustedText(warn.CardID))
 		for _, de := range warn.DeadEnds {
-			_, _ = fmt.Fprintf(w, "  dead end: %s\n", de)
+			_, _ = fmt.Fprintf(w, "  dead end: %s\n", safety.EscapeUntrustedText(de))
 		}
 		for _, br := range warn.BlastRadius {
-			_, _ = fmt.Fprintf(w, "  blast radius: %s\n", br)
+			_, _ = fmt.Fprintf(w, "  blast radius: %s\n", safety.EscapeUntrustedText(br))
 		}
 		for _, co := range warn.Coupled {
-			_, _ = fmt.Fprintf(w, "  coupled: %s\n", co)
+			_, _ = fmt.Fprintf(w, "  coupled: %s\n", safety.EscapeUntrustedText(co))
 		}
 	}
 }

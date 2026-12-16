@@ -44,14 +44,17 @@ const (
 const (
 	exactAppSQL = `SELECT body FROM cards
 		WHERE fp_app = ? AND algo_version = ? AND (superseded_by IS NULL OR superseded_by = '')
+			AND (? = 1 OR freshness != 'stale')
 		ORDER BY CASE tier WHEN 'verified' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END, updated_at DESC, id
 		LIMIT ?`
 	exactAllSQL = `SELECT body FROM cards
 		WHERE fp_all = ? AND algo_version = ? AND (superseded_by IS NULL OR superseded_by = '')
+			AND (? = 1 OR freshness != 'stale')
 		ORDER BY CASE tier WHEN 'verified' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END, updated_at DESC, id
 		LIMIT ?`
 	diagnosticCandidatesSQL = `SELECT body FROM cards
 		WHERE diag_code = ? AND (superseded_by IS NULL OR superseded_by = '')
+			AND (? = 1 OR freshness != 'stale')
 		ORDER BY updated_at DESC, id
 		LIMIT ?`
 	diagnosticAnchorsSQL = `SELECT card_id, path, symbol FROM anchors
@@ -62,20 +65,38 @@ const (
 			AND id IN (SELECT card_id FROM anchors WHERE path IN (SELECT value FROM json_each(?)))
 		ORDER BY updated_at DESC, id
 		LIMIT ?`
-	// The FTS subquery ranks and limits first, then the join maps rowids back to cards. The
-	// relevance is negated so that larger scores are better.
+	// scarCardsByFileSQL keeps only the cards that carry a dead end or a blast radius, and does so before the limit, so
+	// that routine cards on the same file cannot hide a card that records a scar.
+	scarCardsByFileSQL = `SELECT body FROM cards
+		WHERE (superseded_by IS NULL OR superseded_by = '')
+			AND (? = 1 OR freshness != 'stale')
+			AND (COALESCE(json_array_length(body, '$.card.dead_ends'), 0) > 0
+				OR COALESCE(json_array_length(body, '$.card.blast_radius'), 0) > 0)
+			AND id IN (SELECT card_id FROM anchors WHERE path IN (SELECT value FROM json_each(?)))
+		ORDER BY updated_at DESC, id
+		LIMIT ?`
+	// The FTS subquery maps each match to its card, drops the cards that were reported stale, then ranks and limits, so
+	// that stale cards never take a place from a live one. The relevance is negated so that larger scores are better.
 	// bm25 weights follow the column order: signature, symbols, files, text for cards_fts and
 	// signature, symbols for cards_tri. Signature matches count most.
 	ftsLexicalSQL = `SELECT c.body, -f.relevance FROM (
-		SELECT rowid AS fts_rowid, bm25(cards_fts, 8.0, 4.0, 2.0, 1.0) AS relevance
-		FROM cards_fts WHERE cards_fts MATCH ? ORDER BY relevance, rowid LIMIT ?
+		SELECT cards_fts.rowid AS fts_rowid, bm25(cards_fts, 8.0, 4.0, 2.0, 1.0) AS relevance
+		FROM cards_fts
+		JOIN card_fts_map AS fm ON fm.rowid = cards_fts.rowid
+		JOIN cards AS fc ON fc.id = fm.card_id
+		WHERE cards_fts MATCH ? AND (? = 1 OR fc.freshness != 'stale')
+		ORDER BY relevance, cards_fts.rowid LIMIT ?
 	) AS f
 	JOIN card_fts_map AS m ON m.rowid = f.fts_rowid
 	JOIN cards AS c ON c.id = m.card_id
 	ORDER BY f.relevance, f.fts_rowid`
 	ftsTrigramSQL = `SELECT c.body, -f.relevance FROM (
-		SELECT rowid AS fts_rowid, bm25(cards_tri, 8.0, 4.0) AS relevance
-		FROM cards_tri WHERE cards_tri MATCH ? ORDER BY relevance, rowid LIMIT ?
+		SELECT cards_tri.rowid AS fts_rowid, bm25(cards_tri, 8.0, 4.0) AS relevance
+		FROM cards_tri
+		JOIN card_fts_map AS fm ON fm.rowid = cards_tri.rowid
+		JOIN cards AS fc ON fc.id = fm.card_id
+		WHERE cards_tri MATCH ? AND (? = 1 OR fc.freshness != 'stale')
+		ORDER BY relevance, cards_tri.rowid LIMIT ?
 	) AS f
 	JOIN card_fts_map AS m ON m.rowid = f.fts_rowid
 	JOIN cards AS c ON c.id = m.card_id
@@ -99,13 +120,15 @@ func normalizeLimit(limit int) int {
 }
 
 // LookupExact returns active cards whose fp_app equals fpApp, then cards whose fp_all equals fpAll,
-// both restricted to algoVersion. The result lists fingerprint-app hits first and never repeats a card.
-func (s *SQLiteStore) LookupExact(ctx context.Context, fpApp, fpAll string, algoVersion, limit int) ([]model.ScoredCard, error) {
+// both restricted to algoVersion. The result lists fingerprint-app hits first and never repeats a card. Cards that were
+// reported stale are left out before the limit applies unless model.WithStaleCards(true) is passed.
+func (s *SQLiteStore) LookupExact(ctx context.Context, fpApp, fpAll string, algoVersion, limit int, opts ...model.LookupOption) ([]model.ScoredCard, error) {
 	limit = normalizeLimit(limit)
+	stale := boolInt(model.ResolveLookupOptions(opts).IncludeStale)
 	var out []model.ScoredCard
 	seen := make(map[string]struct{})
 	if fpApp != "" {
-		cards, err := s.queryStored(ctx, exactAppSQL, fpApp, algoVersion, limit)
+		cards, err := s.queryStored(ctx, exactAppSQL, fpApp, algoVersion, stale, limit)
 		if err != nil {
 			return nil, classify("lookup by fp_app", err)
 		}
@@ -115,7 +138,7 @@ func (s *SQLiteStore) LookupExact(ctx context.Context, fpApp, fpAll string, algo
 		}
 	}
 	if fpAll != "" && len(out) < limit {
-		cards, err := s.queryStored(ctx, exactAllSQL, fpAll, algoVersion, limit+len(seen))
+		cards, err := s.queryStored(ctx, exactAllSQL, fpAll, algoVersion, stale, limit+len(seen))
 		if err != nil {
 			return nil, classify("lookup by fp_all", err)
 		}
@@ -135,12 +158,13 @@ func (s *SQLiteStore) LookupExact(ctx context.Context, fpApp, fpAll string, algo
 // LookupDiagnostic returns active cards with the diagnostic code diagCode. Each card's score is one
 // plus the number of distinct anchor paths and symbols that the query's files and symbols name. Cards
 // without overlap are still returned, ranked after cards with overlap.
-func (s *SQLiteStore) LookupDiagnostic(ctx context.Context, diagCode string, files, symbols []string, limit int) ([]model.ScoredCard, error) {
+func (s *SQLiteStore) LookupDiagnostic(ctx context.Context, diagCode string, files, symbols []string, limit int, opts ...model.LookupOption) ([]model.ScoredCard, error) {
 	if diagCode == "" {
 		return nil, nil
 	}
 	limit = normalizeLimit(limit)
-	candidates, err := s.queryStored(ctx, diagnosticCandidatesSQL, diagCode, maxDiagnosticCandidates)
+	stale := boolInt(model.ResolveLookupOptions(opts).IncludeStale)
+	candidates, err := s.queryStored(ctx, diagnosticCandidatesSQL, diagCode, stale, maxDiagnosticCandidates)
 	if err != nil {
 		return nil, classify("lookup by diagnostic code", err)
 	}
@@ -231,7 +255,7 @@ func (s *SQLiteStore) anchorOverlap(ctx context.Context, cardIDs, files, symbols
 // terms, the surviving terms that no card contains, the largest IDF mass of surviving terms that a returned
 // card matched, and whether the OR fallback ran. Each card's MatchedTokens are surviving terms as well. The
 // IDF of a term is ln((N+1)/(df+1)) + 1.
-func (s *SQLiteStore) LookupLexical(ctx context.Context, tokens []string, limit int, dfMaxRatio float64, mode model.LexicalMode) ([]model.ScoredCard, model.QueryStats, error) {
+func (s *SQLiteStore) LookupLexical(ctx context.Context, tokens []string, limit int, dfMaxRatio float64, mode model.LexicalMode, opts ...model.LookupOption) ([]model.ScoredCard, model.QueryStats, error) {
 	if dfMaxRatio <= 0 || dfMaxRatio > 1 {
 		return nil, model.QueryStats{}, terr.New(terr.CodeInvalidRequest, fmt.Sprintf("df max ratio must be in (0, 1], got %v", dfMaxRatio))
 	}
@@ -266,7 +290,7 @@ func (s *SQLiteStore) LookupLexical(ctx context.Context, tokens []string, limit 
 		// No card contains a term that the index has never seen, so the AND form cannot match.
 		return nil, stats, nil
 	}
-	hits, usedOr, err := s.lexicalHits(ctx, stats.SurvivingTokens, limit, mode)
+	hits, usedOr, err := s.lexicalHits(ctx, stats.SurvivingTokens, limit, mode, boolInt(model.ResolveLookupOptions(opts).IncludeStale))
 	if err != nil {
 		return nil, stats, classify("lexical lookup", err)
 	}
@@ -297,16 +321,16 @@ func (s *SQLiteStore) LookupLexical(ctx context.Context, tokens []string, limit 
 // lexicalHits returns up to limit hits for the kept terms. The AND form runs first. The OR form runs
 // only in LexicalAndThenOr mode, when the AND form returns fewer than lexicalOrFallbackRows cards and there are
 // at least two terms. usedOr reports whether the OR form ran.
-func (s *SQLiteStore) lexicalHits(ctx context.Context, kept []string, limit int, mode model.LexicalMode) ([]hit, bool, error) {
+func (s *SQLiteStore) lexicalHits(ctx context.Context, kept []string, limit int, mode model.LexicalMode, stale int) ([]hit, bool, error) {
 	probe := max(limit, lexicalOrFallbackRows)
-	hits, err := s.ftsHits(ctx, ftsLexicalSQL, matchExpression(kept, " "), probe)
+	hits, err := s.ftsHits(ctx, ftsLexicalSQL, matchExpression(kept, " "), stale, probe)
 	if err != nil {
 		return nil, false, err
 	}
 	usedOr := false
 	if mode == model.LexicalAndThenOr && len(hits) < lexicalOrFallbackRows && len(kept) > 1 {
 		usedOr = true
-		hits, err = s.ftsHits(ctx, ftsLexicalSQL, matchExpression(kept, " OR "), probe)
+		hits, err = s.ftsHits(ctx, ftsLexicalSQL, matchExpression(kept, " OR "), stale, probe)
 		if err != nil {
 			return nil, false, err
 		}
@@ -317,12 +341,12 @@ func (s *SQLiteStore) lexicalHits(ctx context.Context, kept []string, limit int,
 // LookupTrigram matches substrings of the query against card signatures and symbols with the trigram
 // index. Only whitespace-separated fields of three or more runes take part, and they are combined with OR.
 // Results are ranked by BM25 and carry the matched fields as MatchedTokens.
-func (s *SQLiteStore) LookupTrigram(ctx context.Context, query string, limit int) ([]model.ScoredCard, error) {
+func (s *SQLiteStore) LookupTrigram(ctx context.Context, query string, limit int, opts ...model.LookupOption) ([]model.ScoredCard, error) {
 	fields := trigramFields(query)
 	if len(fields) == 0 {
 		return nil, nil
 	}
-	hits, err := s.ftsHits(ctx, ftsTrigramSQL, matchExpression(fields, " OR "), normalizeLimit(limit))
+	hits, err := s.ftsHits(ctx, ftsTrigramSQL, matchExpression(fields, " OR "), boolInt(model.ResolveLookupOptions(opts).IncludeStale), normalizeLimit(limit))
 	if err != nil {
 		return nil, classify("trigram lookup", err)
 	}
@@ -366,6 +390,23 @@ func (s *SQLiteStore) CardsByFile(ctx context.Context, files []string, includeSt
 	stored, err := s.queryStored(ctx, cardsByFileSQL, boolInt(includeStale), string(filesJSON), normalizeLimit(limit))
 	if err != nil {
 		return nil, classify("lookup cards by file", err)
+	}
+	return cardsOf(stored), nil
+}
+
+// ScarCardsByFile is CardsByFile restricted to the cards that record a dead end or a blast radius. The restriction
+// applies before the limit, so cards that record neither never take the place of one that does.
+func (s *SQLiteStore) ScarCardsByFile(ctx context.Context, files []string, includeStale bool, limit int) ([]model.Card, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	filesJSON, err := json.Marshal(files)
+	if err != nil {
+		return nil, terr.Wrap(terr.CodeInvalidRequest, "encode file list", err)
+	}
+	stored, err := s.queryStored(ctx, scarCardsByFileSQL, boolInt(includeStale), string(filesJSON), normalizeLimit(limit))
+	if err != nil {
+		return nil, classify("lookup scar cards by file", err)
 	}
 	return cardsOf(stored), nil
 }
@@ -423,10 +464,10 @@ func (s *SQLiteStore) queryStored(ctx context.Context, query string, args ...any
 	return out, nil
 }
 
-// ftsHits runs a ranked full-text query whose statement takes the MATCH expression and a row limit.
-// It returns the decoded cards with positive relevance scores.
-func (s *SQLiteStore) ftsHits(ctx context.Context, query, match string, limit int) ([]hit, error) {
-	rows, err := s.reader.QueryContext(ctx, query, match, limit)
+// ftsHits runs a ranked full-text query whose statement takes the MATCH expression, the include-stale flag, and a row
+// limit. It returns the decoded cards with positive relevance scores.
+func (s *SQLiteStore) ftsHits(ctx context.Context, query, match string, includeStale, limit int) ([]hit, error) {
+	rows, err := s.reader.QueryContext(ctx, query, match, includeStale, limit)
 	if err != nil {
 		return nil, fmt.Errorf("run full-text query: %w", err)
 	}

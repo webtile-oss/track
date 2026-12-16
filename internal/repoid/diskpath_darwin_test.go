@@ -73,7 +73,7 @@ func TestResolveGivesOneIdentityToEveryCaseOfAWorkspaceOnMacOS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve(%q): %v", upper, err)
 	}
-	if gitID != gitUpper {
+	if gitID.ID != gitUpper.ID || gitID.Root != gitUpper.Root || gitID.CommonDir != gitUpper.CommonDir {
 		t.Fatalf("git repository identity differs by case:\n %+v\n %+v", gitID, gitUpper)
 	}
 
@@ -89,7 +89,7 @@ func TestResolveGivesOneIdentityToEveryCaseOfAWorkspaceOnMacOS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve upper: %v", err)
 	}
-	if plainID != plainUpper {
+	if plainID.ID != plainUpper.ID || plainID.Root != plainUpper.Root {
 		t.Fatalf("non-git identity differs by case:\n %+v\n %+v", plainID, plainUpper)
 	}
 }

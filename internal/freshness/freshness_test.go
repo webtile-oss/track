@@ -263,14 +263,36 @@ func TestCheckCardHEADCacheHit(t *testing.T) {
 	checker := newTestChecker(t)
 	counter := &countingRunner{calls: map[string]int{}}
 	checker.run = counter.run
+	headReads := 0
+	checker.readHead = func(repoRoot string) (string, bool) {
+		headReads++
+		return readHeadFiles(repoRoot)
+	}
 
 	for range 3 {
 		if got, _ := checker.CheckCard(t.Context(), dir, fixCard(fix), []model.Anchor{fixAnchor("pkg/parse.go", "")}); got != model.FreshnessFresh {
 			t.Fatalf("freshness = %q, want fresh", got)
 		}
 	}
-	if counter.calls["rev-parse"] != 1 {
-		t.Fatalf("rev-parse ran %d times for three checks in one repository, want 1 (cache hit)", counter.calls["rev-parse"])
+	if headReads != 1 {
+		t.Fatalf("HEAD file read ran %d times for three checks in one repository, want 1 (cache hit)", headReads)
+	}
+	if counter.calls["rev-parse"] != 0 {
+		t.Fatalf("rev-parse ran %d times when HEAD files were readable, want 0", counter.calls["rev-parse"])
+	}
+
+	// When the file reader declines, rev-parse runs once and is cached across repeated checks.
+	fallback := newTestChecker(t)
+	fbCounter := &countingRunner{calls: map[string]int{}}
+	fallback.run = fbCounter.run
+	fallback.readHead = func(string) (string, bool) { return "", false }
+	for range 3 {
+		if got, _ := fallback.CheckCard(t.Context(), dir, fixCard(fix), []model.Anchor{fixAnchor("pkg/parse.go", "")}); got != model.FreshnessFresh {
+			t.Fatalf("fallback freshness = %q, want fresh", got)
+		}
+	}
+	if fbCounter.calls["rev-parse"] != 1 {
+		t.Fatalf("fallback rev-parse ran %d times for three checks, want 1 (cache hit)", fbCounter.calls["rev-parse"])
 	}
 }
 
@@ -282,14 +304,51 @@ func TestCheckCardHEADCacheExpires(t *testing.T) {
 	checker := newTestChecker(t)
 	counter := &countingRunner{calls: map[string]int{}}
 	checker.run = counter.run
+	headReads := 0
+	checker.readHead = func(repoRoot string) (string, bool) {
+		headReads++
+		return readHeadFiles(repoRoot)
+	}
 	now := checker.now()
 	checker.now = func() time.Time { return now }
 
 	checker.CheckCard(t.Context(), dir, fixCard(fix), []model.Anchor{fixAnchor("pkg/parse.go", "")})
 	checker.now = func() time.Time { return now.Add(headCacheTTL + time.Second) }
 	checker.CheckCard(t.Context(), dir, fixCard(fix), []model.Anchor{fixAnchor("pkg/parse.go", "")})
-	if counter.calls["rev-parse"] != 2 {
-		t.Fatalf("rev-parse ran %d times after TTL expiry, want 2", counter.calls["rev-parse"])
+	if headReads != 2 {
+		t.Fatalf("HEAD file read ran %d times after TTL expiry, want 2", headReads)
+	}
+	if counter.calls["rev-parse"] != 0 {
+		t.Fatalf("rev-parse ran %d times when HEAD files were readable, want 0", counter.calls["rev-parse"])
+	}
+
+	// Verify TTL expiry on the git rev-parse fallback path as well.
+	fallback := newTestChecker(t)
+	fbCounter := &countingRunner{calls: map[string]int{}}
+	fallback.run = fbCounter.run
+	fallback.readHead = func(string) (string, bool) { return "", false }
+	fallback.now = func() time.Time { return now }
+	fallback.CheckCard(t.Context(), dir, fixCard(fix), []model.Anchor{fixAnchor("pkg/parse.go", "")})
+	fallback.now = func() time.Time { return now.Add(headCacheTTL + time.Second) }
+	fallback.CheckCard(t.Context(), dir, fixCard(fix), []model.Anchor{fixAnchor("pkg/parse.go", "")})
+	if fbCounter.calls["rev-parse"] != 2 {
+		t.Fatalf("fallback rev-parse ran %d times after TTL expiry, want 2", fbCounter.calls["rev-parse"])
+	}
+}
+
+func TestCheckCardExistenceDetectsLineHashDriftWithoutFixCommit(t *testing.T) {
+	dir := t.TempDir()
+	writeRepoFile(t, dir, "pkg/f.go", "package pkg\nfunc Old() {}\n")
+	recorded := ContentHash(filepath.Join(dir, "pkg", "f.go"))
+	checker := newTestChecker(t)
+
+	if got, _ := checker.CheckCard(t.Context(), dir, fixCard(""), []model.Anchor{fixAnchor("pkg/f.go", recorded)}); got != model.FreshnessFresh {
+		t.Fatalf("unchanged content: freshness = %q, want fresh", got)
+	}
+	writeRepoFile(t, dir, "pkg/f.go", "package pkg\nfunc BrandNew() {}\n")
+	got, reason := checker.CheckCard(t.Context(), dir, fixCard(""), []model.Anchor{fixAnchor("pkg/f.go", recorded)})
+	if got != model.FreshnessDrifted || !strings.Contains(reason, "pkg/f.go") {
+		t.Fatalf("rewritten content without fix commit: CheckCard = (%q, %q), want drifted naming pkg/f.go", got, reason)
 	}
 }
 

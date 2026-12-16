@@ -36,7 +36,7 @@ func seedJSONLFixture(t *testing.T) *SQLiteStore {
 	if err := s.SupersedeCard(ctx, "pat_j3", "pat_j1"); err != nil {
 		t.Fatalf("SupersedeCard: %v", err)
 	}
-	if _, err := s.RecordOutcome(ctx, "pat_j2", model.OutcomeWorked, "run"); err != nil {
+	if _, err := s.RecordOutcome(ctx, "pat_j2", model.OutcomeWorked, "run", ""); err != nil {
 		t.Fatalf("RecordOutcome: %v", err)
 	}
 	return s

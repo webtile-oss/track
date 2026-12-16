@@ -92,8 +92,9 @@ func runPerformance(ctx context.Context, dir string, p plan) (*Performance, erro
 			"percentiles. expected_result is the share of samples whose result matched the probe: the intended card for exact " +
 			"and rare lookups, a hit with exactly one pruned term for common lookups, and no hit for unseen terms. db_bytes is " +
 			"page_count times page_size from store.Stats, and file_bytes is the database file plus its WAL file on disk before " +
-			"close. rss_kib is VmRSS from /proc/self/status after two GCs and FreeOSMemory, with the store open. It is " +
-			"process-wide, so on Linux it includes earlier runs in this process, and it is not measured elsewhere.",
+			"close. rss_kib is VmRSS from /proc/self/status after two GCs and FreeOSMemory, with the store open, on Linux, and " +
+			"the peak resident size from getrusage on macOS. It is process-wide, so it includes earlier runs in this process, " +
+			"and it is not measured elsewhere.",
 	}
 	for _, n := range p.perfCards {
 		if err := ctx.Err(); err != nil {
@@ -142,8 +143,11 @@ func measurePerformance(ctx context.Context, dir string, cards, samples int) (Pe
 	if kib, ok := readRSSKiB(); ok {
 		run.RSSMeasured, run.RSSKiB = true, kib
 		run.RSSNote = "VmRSS from /proc/self/status after two GCs, store open; process-wide"
+		if runtime.GOOS == "darwin" {
+			run.RSSNote = "peak resident size from getrusage after two GCs, store open; process-wide"
+		}
 	} else {
-		run.RSSNote = "not measured: VmRSS is read from /proc/self/status, which exists on Linux only"
+		run.RSSNote = "not measured: resident set size is read on Linux and macOS only"
 	}
 	if err := st.Close(); err != nil {
 		return PerfRun{}, fmt.Errorf("close performance store: %w", err)

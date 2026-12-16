@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/webtile-oss/track/internal/model"
 	"github.com/webtile-oss/track/internal/safety"
@@ -18,7 +19,10 @@ import (
 )
 
 // staleOutcomeReason is the drift_reason recorded when feedback marks a card stale.
-const staleOutcomeReason = "reported stale via feedback"
+const staleOutcomeReason = model.ManualStaleReason
+
+// maxNoteRunes caps the note that feedback attaches to an outcome.
+const maxNoteRunes = 240
 
 // Page sizes for ListCards.
 const (
@@ -172,7 +176,7 @@ func (s *SQLiteStore) GetCard(ctx context.Context, id string) (*model.Card, []mo
 	if err != nil {
 		return nil, nil, nil, classify("read card anchors", err)
 	}
-	outcomes, err := loadOutcomes(ctx, tx, id)
+	outcomes, err := loadOutcomes(ctx, tx, id, s.schema >= 2)
 	if err != nil {
 		return nil, nil, nil, classify("read card outcomes", err)
 	}
@@ -237,8 +241,9 @@ func (s *SQLiteStore) SupersedeCard(ctx context.Context, oldID, newID string) er
 // RecordOutcome appends an outcome for cardID and updates its counters and trust state in one write
 // transaction. worked increments worked_count, sets last_verified_at, and promotes a draft to verified.
 // failed increments failed_count. stale sets freshness to stale immediately. did_not_apply only appends
-// the outcome. The returned card is the updated card. A missing card is terr.CodeNotFound.
-func (s *SQLiteStore) RecordOutcome(ctx context.Context, cardID string, result model.OutcomeResult, runRef string) (*model.Card, error) {
+// the outcome. The note is scrubbed of secrets and cut to 240 runes before it is stored with the outcome. The returned
+// card is the updated card. A missing card is terr.CodeNotFound.
+func (s *SQLiteStore) RecordOutcome(ctx context.Context, cardID string, result model.OutcomeResult, runRef, note string) (*model.Card, error) {
 	if cardID == "" {
 		return nil, terr.New(terr.CodeInvalidRequest, "outcome requires a card ID")
 	}
@@ -259,8 +264,8 @@ func (s *SQLiteStore) RecordOutcome(ctx context.Context, cardID string, result m
 	if !found {
 		return nil, terr.New(terr.CodeNotFound, fmt.Sprintf("card %s not found", cardID))
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO outcomes (card_id, at, result, run_ref) VALUES (?, ?, ?, ?)",
-		cardID, now.UnixNano(), string(result), runRef); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO outcomes (card_id, at, result, run_ref, note) VALUES (?, ?, ?, ?, ?)",
+		cardID, now.UnixNano(), string(result), runRef, cleanNote(note)); err != nil {
 		return nil, classify(fmt.Sprintf("append outcome for card %s", cardID), err)
 	}
 	applyOutcome(&sc.Card, result, now)
@@ -273,6 +278,16 @@ func (s *SQLiteStore) RecordOutcome(ctx context.Context, cardID string, result m
 	}
 	card := sc.Card
 	return &card, nil
+}
+
+// cleanNote returns note scrubbed of secrets, flattened to one line, and cut to maxNoteRunes runes.
+func cleanNote(note string) string {
+	scrubbed, _ := safety.ScrubText(note)
+	flat := strings.Join(strings.Fields(stripControl(scrubbed)), " ")
+	if utf8.RuneCountInString(flat) <= maxNoteRunes {
+		return flat
+	}
+	return string([]rune(flat)[:maxNoteRunes])
 }
 
 // applyOutcome updates the trust counters and freshness of card for one recorded outcome.
@@ -755,10 +770,15 @@ func loadAnchors(ctx context.Context, q dbtx, cardID string) ([]model.Anchor, er
 	return out, nil
 }
 
-// loadOutcomes returns the outcome history of cardID in recording order.
-func loadOutcomes(ctx context.Context, q dbtx, cardID string) ([]model.Outcome, error) {
+// loadOutcomes returns the outcome history of cardID in recording order. A database older than schema version 2 has no
+// note column, which a read-only open can still meet.
+func loadOutcomes(ctx context.Context, q dbtx, cardID string, withNote bool) ([]model.Outcome, error) {
+	noteColumn := "NULL"
+	if withNote {
+		noteColumn = "note"
+	}
 	rows, err := q.QueryContext(ctx,
-		"SELECT card_id, at, result, run_ref FROM outcomes WHERE card_id = ? ORDER BY id", cardID)
+		"SELECT card_id, at, result, run_ref, COALESCE("+noteColumn+", '') FROM outcomes WHERE card_id = ? ORDER BY id", cardID)
 	if err != nil {
 		return nil, fmt.Errorf("query outcomes of card %s: %w", cardID, err)
 	}
@@ -768,7 +788,7 @@ func loadOutcomes(ctx context.Context, q dbtx, cardID string) ([]model.Outcome, 
 		var o model.Outcome
 		var at int64
 		var result string
-		if err := rows.Scan(&o.CardID, &at, &result, &o.RunRef); err != nil {
+		if err := rows.Scan(&o.CardID, &at, &result, &o.RunRef, &o.Note); err != nil {
 			return nil, fmt.Errorf("scan outcome of card %s: %w", cardID, err)
 		}
 		o.At = time.Unix(0, at).UTC()

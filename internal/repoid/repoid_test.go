@@ -187,8 +187,11 @@ func TestResolveEmptyWorkspaceUsesWorkingDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve(repo): %v", err)
 	}
-	if got != want {
-		t.Fatalf("Resolve(empty) = %+v, want %+v", got, want)
+	if got.ID != want.ID || got.Root != want.Root || got.CommonDir != want.CommonDir || got.GitDir != want.GitDir || got.IsGit != want.IsGit {
+		t.Fatalf("Resolve(empty) = %+v, want the repository identity of %+v", got, want)
+	}
+	if got.Dir != canonical(t, inner) {
+		t.Fatalf("Resolve(empty).Dir = %q, want the working directory %q", got.Dir, canonical(t, inner))
 	}
 }
 

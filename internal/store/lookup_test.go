@@ -68,7 +68,7 @@ func TestLookupExactPriorityFiltersAndLimit(t *testing.T) {
 		t.Fatalf("limit 1 returned %v, err %v", idsOf(one), err)
 	}
 
-	if _, err := s.RecordOutcome(ctx, "pat_exact_v", model.OutcomeStale, ""); err != nil {
+	if _, err := s.RecordOutcome(ctx, "pat_exact_v", model.OutcomeStale, "", ""); err != nil {
 		t.Fatalf("RecordOutcome: %v", err)
 	}
 	if err := s.SupersedeCard(ctx, "pat_exact_all", "pat_exact_v"); err != nil {
@@ -78,9 +78,17 @@ func TestLookupExactPriorityFiltersAndLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LookupExact fp_all only: %v", err)
 	}
-	// pat_exact_v is stale but still active, so it stays visible; the superseded pat_exact_all must not.
-	if !reflect.DeepEqual(idsOf(after), []string{"pat_exact_v"}) {
-		t.Fatalf("fp_all lookup after supersession = %v, want [pat_exact_v]", idsOf(after))
+	// pat_exact_v was reported stale, so it is hidden unless stale cards are asked for; the superseded pat_exact_all
+	// must never show.
+	if len(after) != 0 {
+		t.Fatalf("fp_all lookup after the report and the supersession = %v, want no card", idsOf(after))
+	}
+	withStale, err := s.LookupExact(ctx, "", "allX", model.SignatureAlgoVersion, 10, model.WithStaleCards(true))
+	if err != nil {
+		t.Fatalf("LookupExact with stale cards: %v", err)
+	}
+	if !reflect.DeepEqual(idsOf(withStale), []string{"pat_exact_v"}) {
+		t.Fatalf("fp_all lookup with stale cards = %v, want [pat_exact_v]", idsOf(withStale))
 	}
 }
 

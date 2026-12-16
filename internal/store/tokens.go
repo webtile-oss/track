@@ -59,9 +59,23 @@ func normalizeTerms(tokens []string) []string {
 }
 
 // quoteFTS returns s as one FTS5 string literal. Embedded double quotes are doubled, so the
-// result is a literal phrase and never an operator, column filter, or NEAR group.
+// result is a literal phrase and never an operator, column filter, or NEAR group. Control characters are dropped: SQLite
+// reads a MATCH expression as a C string, so a NUL byte would cut the literal short and fail the whole query.
 func quoteFTS(s string) string {
-	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+	return `"` + strings.ReplaceAll(stripControl(s), `"`, `""`) + `"`
+}
+
+// stripControl returns s without its control characters.
+func stripControl(s string) string {
+	if !strings.ContainsFunc(s, unicode.IsControl) {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // matchExpression joins the quoted form of each value with sep, producing one MATCH argument. A
@@ -135,7 +149,8 @@ const maxTrigramFields = 8
 func trigramFields(query string) []string {
 	seen := make(map[string]struct{})
 	var out []string
-	for field := range strings.FieldsSeq(query) {
+	// A control character separates fields like white space does, so "ab\x00cd" is two fields and never reaches SQLite.
+	for field := range strings.FieldsFuncSeq(query, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 		if utf8.RuneCountInString(field) < 3 {
 			continue
 		}

@@ -58,7 +58,7 @@ func TestConcurrentReadersWriterAndCheckpoints(t *testing.T) {
 				report("upsert", err)
 			}
 			if i%5 == 0 {
-				if _, err := s.RecordOutcome(ctx, "pat_seed_000", model.OutcomeWorked, "stress"); err != nil {
+				if _, err := s.RecordOutcome(ctx, "pat_seed_000", model.OutcomeWorked, "stress", ""); err != nil {
 					report("outcome", err)
 				}
 			}

@@ -100,8 +100,10 @@ func (s *Service) lookupWith(ctx context.Context, l *lease, req model.LookupRequ
 	}
 	query := strings.TrimSpace(req.Query)
 
+	staleOpt := model.WithStaleCards(req.IncludeStale)
+
 	if sig.FPApp != "" {
-		exact, err := l.st.LookupExact(ctx, sig.FPApp, sig.FPAll, sig.AlgoVersion, limit*candidateFactor)
+		exact, err := l.st.LookupExact(ctx, sig.FPApp, sig.FPAll, sig.AlgoVersion, limit*candidateFactor, staleOpt)
 		if err != nil {
 			return nil, err
 		}
@@ -115,7 +117,7 @@ func (s *Service) lookupWith(ctx context.Context, l *lease, req model.LookupRequ
 	}
 
 	if diag != "" {
-		diags, err := l.st.LookupDiagnostic(ctx, diag, files, symbols, limit*candidateFactor)
+		diags, err := l.st.LookupDiagnostic(ctx, diag, files, symbols, limit*candidateFactor, staleOpt)
 		if err != nil {
 			return nil, err
 		}
@@ -130,7 +132,7 @@ func (s *Service) lookupWith(ctx context.Context, l *lease, req model.LookupRequ
 	}
 
 	tokens := signature.Tokenize(strings.Join(slices.Concat([]string{query, sig.ErrorPattern, diag}, files, symbols), " "))
-	lexical, trigram, err := s.textTiers(ctx, l, query, tokens, files, symbols, limit, mode)
+	lexical, trigram, err := s.textTiers(ctx, l, query, tokens, files, symbols, limit, mode, req.IncludeStale)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +155,8 @@ func (s *Service) lookupWith(ctx context.Context, l *lease, req model.LookupRequ
 // Each returned hit has cleared the strict relevance cutoff of its tier. The cutoff counts only the query terms
 // that survived document-frequency pruning: a term that most cards contain neither earns a card a place nor
 // stands as a shared anchor.
-func (s *Service) textTiers(ctx context.Context, l *lease, query string, tokens, files, symbols []string, limit int, mode lookupMode) ([]model.ScoredCard, []model.ScoredCard, error) {
+func (s *Service) textTiers(ctx context.Context, l *lease, query string, tokens, files, symbols []string, limit int, mode lookupMode, includeStale bool) ([]model.ScoredCard, []model.ScoredCard, error) {
+	staleOpt := model.WithStaleCards(includeStale)
 	var lexical []model.ScoredCard
 	rows := 0
 	if len(tokens) > 0 {
@@ -169,7 +172,7 @@ func (s *Service) textTiers(ctx context.Context, l *lease, query string, tokens,
 		if mode == lookupObserved {
 			lexicalMode = model.LexicalAndOnly
 		}
-		hits, qstats, err := l.st.LookupLexical(ctx, tokens, limit*candidateFactor, dfMax, lexicalMode)
+		hits, qstats, err := l.st.LookupLexical(ctx, tokens, limit*candidateFactor, dfMax, lexicalMode, staleOpt)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -182,7 +185,7 @@ func (s *Service) textTiers(ctx context.Context, l *lease, query string, tokens,
 			return sharesAnchor(sc.Card, surviving) || (mode == lookupExplore && len(sc.MatchedTokens) >= 2)
 		})
 		if mode == lookupObserved && len(lexical) == 0 {
-			lexical, err = s.rewordedLexical(ctx, l, qstats, files, symbols, limit, dfMax)
+			lexical, err = s.rewordedLexical(ctx, l, qstats, files, symbols, limit, dfMax, includeStale)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -192,7 +195,7 @@ func (s *Service) textTiers(ctx context.Context, l *lease, query string, tokens,
 	var trigram []model.ScoredCard
 	fields := trigramFields(query)
 	if rows == 0 && len(fields) > 0 {
-		hits, err := l.st.LookupTrigram(ctx, query, limit*candidateFactor)
+		hits, err := l.st.LookupTrigram(ctx, query, limit*candidateFactor, staleOpt)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -210,7 +213,7 @@ func (s *Service) textTiers(ctx context.Context, l *lease, query string, tokens,
 // distinctive IDF mass, and it asks for every other term, so a failure made mostly of unseen words stays silent. The
 // card must also be anchored on a file or symbol that the failure names exactly, since matching words alone cannot say
 // that the failure happened in the same place.
-func (s *Service) rewordedLexical(ctx context.Context, l *lease, first model.QueryStats, files, symbols []string, limit int, dfMax float64) ([]model.ScoredCard, error) {
+func (s *Service) rewordedLexical(ctx context.Context, l *lease, first model.QueryStats, files, symbols []string, limit int, dfMax float64, includeStale bool) ([]model.ScoredCard, error) {
 	if len(first.NovelTokens) == 0 || first.TotalIDFMass <= 0 || first.NovelIDFMass > maxNovelMassRatio*first.TotalIDFMass {
 		return nil, nil
 	}
@@ -218,7 +221,7 @@ func (s *Service) rewordedLexical(ctx context.Context, l *lease, first model.Que
 	if len(known) == 0 || len(files)+len(symbols) == 0 {
 		return nil, nil
 	}
-	hits, qstats, err := l.st.LookupLexical(ctx, known, limit*candidateFactor, dfMax, model.LexicalAndOnly)
+	hits, qstats, err := l.st.LookupLexical(ctx, known, limit*candidateFactor, dfMax, model.LexicalAndOnly, model.WithStaleCards(includeStale))
 	if err != nil {
 		return nil, err
 	}

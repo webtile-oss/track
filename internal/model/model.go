@@ -136,12 +136,14 @@ type Anchor struct {
 	LineHash string     `json:"line_hash,omitempty"`
 }
 
-// Outcome is an append-only verification event linked to a Pattern Card.
+// Outcome is an append-only verification event linked to a Pattern Card. Note is the short free-text remark that
+// the reporter attached, scrubbed and capped before it is stored.
 type Outcome struct {
 	CardID string        `json:"card_id"`
 	At     time.Time     `json:"at"`
 	Result OutcomeResult `json:"result"`
 	RunRef string        `json:"run_ref,omitempty"`
+	Note   string        `json:"note,omitempty"`
 }
 
 // CoChangeEdge stores statistical git co-change coupling between two repository files.
@@ -469,6 +471,21 @@ type StatusResponse struct {
 	Stats          *StoreStats `json:"stats,omitempty"`
 }
 
+// ManualStaleReason is the drift reason that feedback records when a reporter marks a card stale. A stale card in the
+// store is always the result of such a report: freshness that follows from the files of one checkout is computed when
+// a card is retrieved and never written back, because one store serves every worktree of a repository.
+const ManualStaleReason = "reported stale via feedback"
+
+// MinInjectTrust is the lowest Wilson lower bound at which a card may be put into agent context without being asked
+// for. A card without any outcome scores about 0.28, and a card that failed twice without ever working scores about
+// 0.18, so a card that was downvoted more than once stays out of hooks until a worked report lifts it again.
+const MinInjectTrust = 0.18
+
+// TrustedForInjection reports whether a card with the given outcome counts may be injected unprompted by a hook.
+func TrustedForInjection(worked, failed int) bool {
+	return WilsonLowerBound(worked, failed) >= MinInjectTrust
+}
+
 // Wilson score parameters. Each outcome count gets wilsonPseudoCount pseudo-observations, a Laplace prior
 // that makes the bound of a card with no outcomes a neutral, non-zero trust. The z value is 1.0, which gives
 // the one-sided 84% lower bound, and that keeps the bound strictly increasing in worked and decreasing in failed.
@@ -522,22 +539,61 @@ func FreshnessWeight(f Freshness) float64 {
 	}
 }
 
+// LookupOptions tunes one store lookup. The zero value returns active cards that were not reported stale.
+type LookupOptions struct {
+	// IncludeStale also returns cards that were reported stale.
+	IncludeStale bool
+}
+
+// LookupOption changes the LookupOptions of one store lookup.
+type LookupOption func(*LookupOptions)
+
+// WithStaleCards makes a lookup return cards that were reported stale as well.
+func WithStaleCards(include bool) LookupOption {
+	return func(o *LookupOptions) { o.IncludeStale = include }
+}
+
+// ResolveLookupOptions applies opts in order to the zero LookupOptions.
+func ResolveLookupOptions(opts []LookupOption) LookupOptions {
+	var o LookupOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return o
+}
+
+// EpisodeRecord is the persisted state of one open fail episode: the failing command of one agent session and what the
+// episode observed since. Body is the JSON the engine stores and reads back; the store never interprets it.
+type EpisodeRecord struct {
+	SessionID string
+	Command   string
+	UpdatedAt time.Time
+	Body      []byte
+}
+
 // Store defines the per-repository persistence and tiered-index contract implemented by internal/store.
 type Store interface {
 	UpsertCard(ctx context.Context, card Card, anchors []Anchor, doc SearchDocument) (id string, deduped bool, err error)
 	GetCard(ctx context.Context, id string) (*Card, []Anchor, []Outcome, error)
 	SupersedeCard(ctx context.Context, oldID, newID string) error
-	RecordOutcome(ctx context.Context, cardID string, result OutcomeResult, runRef string) (*Card, error)
+	RecordOutcome(ctx context.Context, cardID string, result OutcomeResult, runRef, note string) (*Card, error)
 	UpdateFreshness(ctx context.Context, cardID string, freshness Freshness, driftReason string) error
 	ListCards(ctx context.Context, filter CardFilter) ([]Card, error)
-	LookupExact(ctx context.Context, fpApp, fpAll string, algoVersion, limit int) ([]ScoredCard, error)
-	LookupDiagnostic(ctx context.Context, diagCode string, files, symbols []string, limit int) ([]ScoredCard, error)
-	LookupLexical(ctx context.Context, tokens []string, limit int, dfMaxRatio float64, mode LexicalMode) ([]ScoredCard, QueryStats, error)
-	LookupTrigram(ctx context.Context, query string, limit int) ([]ScoredCard, error)
+	LookupExact(ctx context.Context, fpApp, fpAll string, algoVersion, limit int, opts ...LookupOption) ([]ScoredCard, error)
+	LookupDiagnostic(ctx context.Context, diagCode string, files, symbols []string, limit int, opts ...LookupOption) ([]ScoredCard, error)
+	LookupLexical(ctx context.Context, tokens []string, limit int, dfMaxRatio float64, mode LexicalMode, opts ...LookupOption) ([]ScoredCard, QueryStats, error)
+	LookupTrigram(ctx context.Context, query string, limit int, opts ...LookupOption) ([]ScoredCard, error)
 	QueryDocFreq(ctx context.Context, tokens []string) (map[string]int, int, error)
 	UpsertCoChange(ctx context.Context, edges []CoChangeEdge) error
 	CoupledFiles(ctx context.Context, files []string, minConfidence float64, limit int) ([]CoChangeEdge, error)
 	CardsByFile(ctx context.Context, files []string, includeStale bool, limit int) ([]Card, error)
+	ScarCardsByFile(ctx context.Context, files []string, includeStale bool, limit int) ([]Card, error)
+	SaveEpisode(ctx context.Context, rec EpisodeRecord) error
+	LoadEpisodes(ctx context.Context, sessionID string, notBefore time.Time) ([]EpisodeRecord, error)
+	DeleteEpisode(ctx context.Context, sessionID, command string) error
+	PruneEpisodes(ctx context.Context, notBefore time.Time, keep int) error
 	SaveQuarantine(ctx context.Context, item QuarantineItem) error
 	ListQuarantine(ctx context.Context, limit int) ([]QuarantineItem, error)
 	Stats(ctx context.Context) (StoreStats, error)

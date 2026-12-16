@@ -316,22 +316,22 @@ func TestRecordOutcomeUpdatesTrustAndHistory(t *testing.T) {
 	draft.Source = model.SourceHookEpisode
 	mustUpsert(t, s, draft, testAnchors(), model.SearchDocument{Text: "outcome"})
 
-	card, err := s.RecordOutcome(ctx, "pat_outcome", model.OutcomeFailed, "run-1")
+	card, err := s.RecordOutcome(ctx, "pat_outcome", model.OutcomeFailed, "run-1", "")
 	if err != nil || card.Provenance.FailedCount != 1 || card.Tier != model.TierDraft {
 		t.Fatalf("failed outcome: card=%+v err=%v", card, err)
 	}
-	card, err = s.RecordOutcome(ctx, "pat_outcome", model.OutcomeDidNotApply, "")
+	card, err = s.RecordOutcome(ctx, "pat_outcome", model.OutcomeDidNotApply, "", "")
 	if err != nil || card.Provenance.FailedCount != 1 || card.Provenance.WorkedCount != 0 {
 		t.Fatalf("did_not_apply must not change counters: card=%+v err=%v", card, err)
 	}
-	card, err = s.RecordOutcome(ctx, "pat_outcome", model.OutcomeWorked, "run-2")
+	card, err = s.RecordOutcome(ctx, "pat_outcome", model.OutcomeWorked, "run-2", "")
 	if err != nil {
 		t.Fatalf("worked outcome: %v", err)
 	}
 	if card.Tier != model.TierVerified || card.Provenance.WorkedCount != 1 || card.Provenance.LastVerifiedAt.IsZero() {
 		t.Fatalf("worked outcome must promote draft to verified: %+v", card)
 	}
-	card, err = s.RecordOutcome(ctx, "pat_outcome", model.OutcomeStale, "")
+	card, err = s.RecordOutcome(ctx, "pat_outcome", model.OutcomeStale, "", "")
 	if err != nil {
 		t.Fatalf("stale outcome: %v", err)
 	}
@@ -358,9 +358,9 @@ func TestRecordOutcomeUpdatesTrustAndHistory(t *testing.T) {
 		t.Fatalf("first outcome run ref = %q, want run-1", outcomes[0].RunRef)
 	}
 
-	_, err = s.RecordOutcome(ctx, "pat_missing", model.OutcomeWorked, "")
+	_, err = s.RecordOutcome(ctx, "pat_missing", model.OutcomeWorked, "", "")
 	requireCode(t, err, terr.CodeNotFound)
-	_, err = s.RecordOutcome(ctx, "pat_outcome", "bogus", "")
+	_, err = s.RecordOutcome(ctx, "pat_outcome", "bogus", "", "")
 	requireCode(t, err, terr.CodeInvalidRequest)
 }
 
@@ -585,7 +585,7 @@ func TestThreeDuplicateMergesKeepCountsHonestAndFieldCaps(t *testing.T) {
 	base := testCard("pat_dup_base")
 	base.Provenance.PatchID = "patch-dup"
 	mustUpsert(t, s, base, testAnchors(), model.SearchDocument{Text: "dup base"})
-	if _, err := s.RecordOutcome(ctx, "pat_dup_base", model.OutcomeWorked, "run-1"); err != nil {
+	if _, err := s.RecordOutcome(ctx, "pat_dup_base", model.OutcomeWorked, "run-1", ""); err != nil {
 		t.Fatalf("RecordOutcome: %v", err)
 	}
 

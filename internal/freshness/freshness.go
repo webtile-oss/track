@@ -18,6 +18,7 @@ import (
 
 	"github.com/webtile-oss/track/internal/config"
 	"github.com/webtile-oss/track/internal/model"
+	"github.com/webtile-oss/track/internal/repoid"
 )
 
 // Bounds for the HEAD cache and the git calls made by CheckCard.
@@ -48,6 +49,7 @@ type headEntry struct {
 type Checker struct {
 	gitTimeout time.Duration
 	now        func() time.Time
+	readHead   func(repoRoot string) (string, bool)
 	run        gitRunner
 
 	mu    sync.Mutex
@@ -60,6 +62,7 @@ func NewChecker(cfg config.Config) *Checker {
 	return &Checker{
 		gitTimeout: timeout,
 		now:        time.Now,
+		readHead:   readHeadFiles,
 		run: func(ctx context.Context, dir string, maxBytes int64, args ...string) ([]byte, error) {
 			return RunGit(ctx, dir, timeout, maxBytes, args...)
 		},
@@ -75,23 +78,31 @@ type anchorFile struct {
 
 // CheckCard returns the freshness of card and a short drift reason when it is not fresh. An explicitly
 // stale card stays stale. A card without a fix commit, or in a directory that is not a git work tree
-// with a commit, is judged by whether its raise and fix files still exist. Otherwise the files changed
-// by `git diff --name-only <fix>..HEAD` and the anchors whose content hash changed decide the result:
-// no change is fresh, some change is drifted, and every watched file deleted is stale. The repoRoot
-// must be the repository root that anchors are relative to.
+// with a commit, is judged by whether its raise and fix files still exist and still hold the content that was
+// recorded. Otherwise the files changed by `git diff --name-only <fix>..HEAD` and the anchors whose content hash
+// changed decide the result: no change is fresh, some change is drifted, and every watched file deleted is stale. The
+// repoRoot must be the repository root that anchors are relative to.
 func (c *Checker) CheckCard(ctx context.Context, repoRoot string, card model.Card, anchors []model.Anchor) (model.Freshness, string) {
-	if card.Provenance.Freshness == model.FreshnessStale {
-		reason := card.Provenance.DriftReason
-		if reason == "" {
-			reason = "marked stale"
-		}
-		return model.FreshnessStale, reason
+	if verdict, reason, decided := markedStale(card); decided {
+		return verdict, reason
+	}
+	if len(watchedFiles(anchors)) == 0 {
+		return model.FreshnessFresh, ""
+	}
+	head, inGit := c.headSHA(ctx, repoRoot)
+	return c.CheckCardAt(ctx, repoRoot, head, inGit, card, anchors)
+}
+
+// CheckCardAt is CheckCard for a caller that already knows the commit that HEAD names in repoRoot, so that no process is
+// started to ask. inGit is false when repoRoot is not a git work tree with a commit, and head is ignored then.
+func (c *Checker) CheckCardAt(ctx context.Context, repoRoot, head string, inGit bool, card model.Card, anchors []model.Anchor) (model.Freshness, string) {
+	if verdict, reason, decided := markedStale(card); decided {
+		return verdict, reason
 	}
 	watched := watchedFiles(anchors)
 	if len(watched) == 0 {
 		return model.FreshnessFresh, ""
 	}
-	head, inGit := c.headSHA(ctx, repoRoot)
 	fix := card.Provenance.FixCommit
 	if !inGit || !validRevision(fix) {
 		return existenceVerdict(repoRoot, watched)
@@ -104,6 +115,19 @@ func (c *Checker) CheckCard(ctx context.Context, repoRoot string, card model.Car
 		return c.gitVerdict(repoRoot, watched, changed, fix)
 	}
 	return c.gitVerdict(repoRoot, watched, nil, fix)
+}
+
+// markedStale reports the verdict of a card that a reporter marked stale, which no check overturns. The freshness that
+// follows from the files of one checkout is never stored, so a stale card in the store is always such a report.
+func markedStale(card model.Card) (model.Freshness, string, bool) {
+	if card.Provenance.Freshness != model.FreshnessStale {
+		return "", "", false
+	}
+	reason := card.Provenance.DriftReason
+	if reason == "" {
+		reason = "marked stale"
+	}
+	return model.FreshnessStale, reason, true
 }
 
 // watchedFiles returns the distinct raise and fix anchor paths in anchor order. The first anchor
@@ -145,22 +169,29 @@ func cleanRelPath(p string) (string, bool) {
 	return cleaned, true
 }
 
-// existenceVerdict judges a card without git history: all watched files missing is stale, some
-// missing is drifted, and all present is fresh.
+// existenceVerdict judges a card without git history: all watched files missing is stale, some missing is drifted, and a
+// file that is present but no longer holds the content that was hashed when the card was recorded counts as changed,
+// which makes the card drifted. A card whose files all exist and still match is fresh.
 func existenceVerdict(repoRoot string, watched []anchorFile) (model.Freshness, string) {
-	var missing []string
+	var missing, changed []string
 	for _, f := range watched {
-		if _, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(f.path))); errors.Is(err, fs.ErrNotExist) {
+		abs := filepath.Join(repoRoot, filepath.FromSlash(f.path))
+		if _, err := os.Stat(abs); errors.Is(err, fs.ErrNotExist) {
 			missing = append(missing, f.path)
+		} else if f.lineHash != "" && contentChanged(abs, f.lineHash) {
+			changed = append(changed, f.path)
 		}
 	}
 	switch {
-	case len(missing) == 0:
+	case len(missing) == 0 && len(changed) == 0:
 		return model.FreshnessFresh, ""
 	case len(missing) == len(watched):
 		return model.FreshnessStale, fmt.Sprintf("all %d anchored file(s) missing: %s", len(watched), listPaths(missing))
-	default:
+	case len(changed) == 0:
 		return model.FreshnessDrifted, fmt.Sprintf("%d of %d anchored file(s) missing: %s", len(missing), len(watched), listPaths(missing))
+	default:
+		gone := append(slices.Clone(changed), missing...)
+		return model.FreshnessDrifted, fmt.Sprintf("%d of %d anchored file(s) changed since recorded: %s", len(gone), len(watched), listPaths(gone))
 	}
 }
 
@@ -227,14 +258,21 @@ func (c *Checker) headSHA(ctx context.Context, repoRoot string) (string, bool) {
 	}
 	c.mu.Unlock()
 
-	out, err := c.run(ctx, repoRoot, maxHeadBytes, "rev-parse", "--verify", "--quiet", "HEAD")
-	if err != nil && ctx.Err() != nil {
-		return "", false
-	}
 	entry := headEntry{at: now}
-	if err == nil {
-		entry.sha = strings.TrimSpace(string(out))
-		entry.ok = entry.sha != ""
+	if c.readHead != nil {
+		if sha, ok := c.readHead(repoRoot); ok {
+			entry.sha, entry.ok = sha, true
+		}
+	}
+	if !entry.ok {
+		out, err := c.run(ctx, repoRoot, maxHeadBytes, "rev-parse", "--verify", "--quiet", "HEAD")
+		if err != nil && ctx.Err() != nil {
+			return "", false
+		}
+		if err == nil {
+			entry.sha = strings.TrimSpace(string(out))
+			entry.ok = entry.sha != ""
+		}
 	}
 
 	c.mu.Lock()
@@ -242,6 +280,16 @@ func (c *Checker) headSHA(ctx context.Context, repoRoot string) (string, bool) {
 	c.evictHeadsLocked(repoRoot)
 	c.heads[repoRoot] = entry
 	return entry.sha, entry.ok
+}
+
+// readHeadFiles reads the commit that HEAD names from the git files of the work tree at repoRoot, without starting git. It
+// reports false when repoRoot has no plain .git directory, or its refs need git to read.
+func readHeadFiles(repoRoot string) (string, bool) {
+	gitDir := filepath.Join(repoRoot, ".git")
+	if info, err := os.Stat(gitDir); err != nil || !info.IsDir() {
+		return "", false
+	}
+	return repoid.ReadHead(gitDir, gitDir)
 }
 
 // evictHeadsLocked makes room for one more entry under maxHeadEntries by dropping the oldest entries.

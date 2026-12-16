@@ -155,7 +155,7 @@ func quickCheck(ctx context.Context, q dbtx) error {
 		return fmt.Errorf("run quick_check: %w", err)
 	}
 	if result != "ok" {
-		return fmt.Errorf("quick_check reported %q", result)
+		return fmt.Errorf("%w: quick_check reported %q", errIndexDamage, result)
 	}
 	return nil
 }
@@ -171,6 +171,11 @@ func verifyIndexes(ctx context.Context, q dbtx) error {
 	if _, err := q.ExecContext(ctx, "INSERT INTO cards_tri (cards_tri) VALUES ('integrity-check')"); err != nil {
 		return fmt.Errorf("FTS5 integrity-check on cards_tri: %w", err)
 	}
+	return verifyIndexCounts(ctx, q)
+}
+
+// verifyIndexCounts checks with reads only that each derived index holds exactly the active cards.
+func verifyIndexCounts(ctx context.Context, q dbtx) error {
 	var active, mapped, mappedActive, fts, tri int
 	counts := []struct {
 		query string
@@ -189,8 +194,8 @@ func verifyIndexes(ctx context.Context, q dbtx) error {
 		}
 	}
 	if active != mapped || mapped != mappedActive || fts != mapped || tri != mapped {
-		return fmt.Errorf("derived index drift: %d active cards, %d mapped, %d mapped active, %d full-text rows, %d trigram rows",
-			active, mapped, mappedActive, fts, tri)
+		return fmt.Errorf("%w: derived index drift: %d active cards, %d mapped, %d mapped active, %d full-text rows, %d trigram rows",
+			errIndexDamage, active, mapped, mappedActive, fts, tri)
 	}
 	return nil
 }

@@ -1,7 +1,11 @@
 // Package store holds the SQLite schema for webtile-track Pattern Card databases.
 package store
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/webtile-oss/track/internal/model"
+)
 
 // tableStatements create the authoritative tables and their secondary indexes. The cards table is
 // the single source of truth; every other index is derived from it.
@@ -50,7 +54,8 @@ var tableStatements = []string{
 	card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
 	at INTEGER NOT NULL,
 	result TEXT NOT NULL,
-	run_ref TEXT
+	run_ref TEXT,
+	note TEXT
 )`,
 	// Beyond the specified index list: GetCard reads outcomes by card_id.
 	`CREATE INDEX IF NOT EXISTS outcomes_card_id ON outcomes(card_id)`,
@@ -71,6 +76,16 @@ var tableStatements = []string{
 	payload TEXT NOT NULL,
 	title_hint TEXT
 )`,
+	// episodes holds the open fail episodes of this repository, so that a daemon restart, or a hook that runs in its own
+	// process, still finds the failing run that a later passing run closes. body is JSON that only the engine reads.
+	`CREATE TABLE IF NOT EXISTS episodes (
+	session_id TEXT NOT NULL,
+	command TEXT NOT NULL,
+	updated_at INTEGER NOT NULL,
+	body TEXT NOT NULL,
+	PRIMARY KEY (session_id, command)
+)`,
+	`CREATE INDEX IF NOT EXISTS episodes_updated_at ON episodes(updated_at)`,
 	// card_fts_map gives each active card a stable int64 rowid for the contentless FTS5 tables.
 	// Only active (non-superseded) cards have a row here, so the row count equals the indexed document count.
 	`CREATE TABLE IF NOT EXISTS card_fts_map (
@@ -99,5 +114,24 @@ var ftsDropStatements = []string{
 }
 
 // schemaStatements is the complete schema applied to a new database. It must stay consistent with
-// SchemaVersion: the final statement records SchemaVersion 1 in PRAGMA user_version.
-var schemaStatements = slices.Concat(tableStatements, ftsCreateStatements, []string{"PRAGMA user_version = 1"})
+// SchemaVersion: the final statement records SchemaVersion 2 in PRAGMA user_version.
+var schemaStatements = slices.Concat(tableStatements, ftsCreateStatements, []string{"PRAGMA user_version = 2"})
+
+// upgradeV1Statements bring a version 1 database to version 2. They add the outcome note column and the episodes table,
+// and they reset the freshness that version 1 wrote back after computing it for one checkout. Only a report that a card
+// is stale stays: the files of one worktree say nothing about the same card in another worktree of the repository.
+var upgradeV1Statements = []string{
+	`ALTER TABLE outcomes ADD COLUMN note TEXT`,
+	`CREATE TABLE IF NOT EXISTS episodes (
+	session_id TEXT NOT NULL,
+	command TEXT NOT NULL,
+	updated_at INTEGER NOT NULL,
+	body TEXT NOT NULL,
+	PRIMARY KEY (session_id, command)
+)`,
+	`CREATE INDEX IF NOT EXISTS episodes_updated_at ON episodes(updated_at)`,
+	`UPDATE cards SET freshness = 'fresh', drift_reason = '',
+		body = json_remove(json_set(body, '$.card.provenance.freshness', 'fresh'), '$.card.provenance.drift_reason')
+		WHERE freshness IN ('stale', 'drifted') AND COALESCE(drift_reason, '') != '` + model.ManualStaleReason + `'`,
+	`PRAGMA user_version = 2`,
+}

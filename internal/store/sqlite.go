@@ -11,8 +11,11 @@ import (
 
 // SQLite primary result codes the store reacts to.
 const (
+	sqliteReadOnly   = 8
+	sqliteCorrupt    = 11
 	sqliteCantOpen   = 14
 	sqliteConstraint = 19
+	sqliteNotADB     = 26
 )
 
 // dbtx is the statement surface shared by *sql.DB and *sql.Tx.
@@ -51,6 +54,9 @@ func classify(msg string, err error) error {
 	}
 	if code, ok := sqliteCode(err); ok && code == sqliteConstraint {
 		return terr.Wrap(terr.CodeConflict, msg, err)
+	}
+	if code, ok := sqliteCode(err); ok && code == sqliteReadOnly {
+		return terr.Wrap(terr.CodeStoreUnavailable, msg+": the store is read-only here, so nothing can be written", err)
 	}
 	return terr.Wrap(terr.CodeInternal, msg, err)
 }

@@ -57,7 +57,7 @@ func (s *Service) Feedback(ctx context.Context, req model.FeedbackRequest) (*mod
 		return nil, err
 	}
 	defer l.release()
-	card, err := l.st.RecordOutcome(ctx, cardID, req.Result, req.RunRef)
+	card, err := l.st.RecordOutcome(ctx, cardID, req.Result, req.RunRef, req.Note)
 	if err != nil {
 		return nil, err
 	}

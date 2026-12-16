@@ -75,7 +75,7 @@ Installer options: `PRODUCTS`, `VERSION`, `VERSION_TRACK`, `INSTALL_DIR`, `BASE_
 webtile-track setup
 ```
 
-Setup registers the product-scoped `webtile-track` MCP server, its `SKILL.md`, and optional silent-unless-hit hooks at user scope in Claude Code, Codex CLI, Grok Build / Cursor (`grok` CLI with `~/.cursor/mcp.json` fallback), Pi, and opencode without overwriting sibling Webtile tools (`webtile-scrape`, `webtile-focus`, `webtile-search`). Use `--harness claude,codex,grok` (both `grok` and `cursor` are accepted) to limit targets, `--hooks on|off` to control hook wiring, `--dry-run` to preview, `--yes` to accept without prompting, and `--undo` to remove what setup added.
+Setup registers the product-scoped `webtile-track` MCP server, its `SKILL.md` (mode `0644`), and optional silent-unless-hit hooks at user scope in Claude Code, Antigravity (`agy`), Codex CLI, Grok Build / Cursor (`grok` CLI with `~/.cursor/mcp.json` fallback), Pi, and opencode without overwriting sibling Webtile tools (`webtile-scrape`, `webtile-focus`, `webtile-search`). Planning, `doctor`, and no-op `--undo` scan harness configuration files read-only without spawning harness CLIs or daemons. On macOS, `setup` registers the stable absolute binary path (keeping symlinks such as Homebrew's) so desktop-launched agents work without a shell `PATH`. For Codex CLI, `setup` respects `CODEX_HOME`, adds `env_vars` (`XDG_RUNTIME_DIR`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`) through symlinked `config.toml`, preserves hook array indices in `hooks.json`, and warns on `--undo` if removing hooks shifts subsequent `[hooks.state]` indices. For Pi, `--hooks on` installs a managed `$PI_CODING_AGENT_DIR/extensions/webtile-track.ts` extension (removed by `--undo`) and `--pi-exposure` updates existing entries cleanly. Use `--harness claude,agy,codex,grok,pi,opencode` (`antigravity` and `cursor` aliases are also accepted) to limit targets, `--hooks on|off` to control hook wiring, `--dry-run` to preview, `--yes` to accept without prompting (leaving update checks off), and `--undo` to remove what setup added.
 
 <details>
 <summary>Register by hand</summary>
@@ -102,7 +102,7 @@ Any other MCP client takes the same command in its JSON configuration:
 
 ## MCP tools
 
-The MCP server is named `webtile-track` (title `Webtile Track`) and exposes five tools with strict closed JSON schemas (`additionalProperties: false`). Every retrieved card is returned with `advisory: true` and `executed_by_server: false`.
+The MCP server is named `webtile-track` (title `Webtile Track`) and exposes five tools with strict closed JSON schemas (`additionalProperties: false`). Daemon startup is lazy: `initialize` and `tools/list` spawn zero daemons, and the shared daemon connects on the first `tools/call`. Initialization instructions front-load all five tool names and triggers within the first 220 characters. Every successful response carries HTML-escaped minified JSON text together with a matching `structuredContent` object, and every retrieved card is returned with `advisory: true` and `executed_by_server: false`.
 
 | Tool | Key Inputs | Returns |
 | --- | --- | --- |
@@ -121,7 +121,7 @@ webtile-track mcp                           # stdio MCP server (joins or starts 
 webtile-track serve                         # shared daemon (0600 Unix socket on Unix; loopback TCP + token on Windows)
 webtile-track stop                          # stop the running shared daemon
 webtile-track status                        # daemon health, repo ID, and card counts
-webtile-track doctor                        # check data dir, git, daemon, and harness registrations
+webtile-track doctor [--json]               # read-only check of data dir, git, daemon, and harness scan
 webtile-track lookup --error "..."          # tiered fingerprint + DF-pruned BM25F lookup
 webtile-track precheck --file auth.go       # check recorded dead ends and blast radius before editing
 webtile-track record --title "..." ...      # record a grounded Pattern Card
@@ -141,13 +141,14 @@ webtile-track version                       # build version, commit, Go version,
 Silent-unless-hit hook behavior:
 
 - `hook --phase pre` checks target files via `precheck` and writes zero bytes to stdout when no active dead ends or scars apply. It never emits `decision: "block"`.
-- `hook --phase post` extracts a normalized failure signature on non-zero command exits, queries for `verified` (or exact-fingerprint `draft`) hits, and stays silent on misses. On a fail -> edit -> pass transition (with at least one real edit; flaky runs with zero edits create no card), it saves a `draft` card and emits one short nudge inviting `record`.
-- All injected hook text is wrapped client-side inside `<untrusted_pattern_card advisory="true" executed_by_server="false">...</untrusted_pattern_card>`.
+- `hook --phase post` streams large payloads cleanly, extracts a normalized failure signature on non-zero command exits, queries for trusted `verified` (or exact-fingerprint `draft`) hits, and stays silent on misses or downvoted cards. Episodes persist in SQLite across daemon restarts; on a fail -> real code edit -> pass transition (non-comment, non-whitespace diff; flaky runs, comment-only changes, pure reverts, and doc-only edits create no draft), it saves a `draft` card and emits one short nudge inviting `record`.
+- All injected hook text is wrapped client-side inside a single `<untrusted_pattern_card advisory="true" executed_by_server="false">...</untrusted_pattern_card>` frame.
+- Read-only CLI commands (`lookup`, `precheck`, `inspect`, `status`, `export`) with `--standalone` open SQLite in true read-only mode (`mode=ro`) so they work inside read-only sandboxes without taking write locks.
 
 ## Storage and retrieval
 
-- **Zero repo pollution by default:** Per-repository SQLite databases live under `<userDataDir>/webtile/track/repos/<repo-id>.db`, keyed by the canonical git common directory so linked git worktrees share one store automatically.
-- **Pure-Go SQLite + contentless FTS5:** Built with `modernc.org/sqlite` v1.64.0 (SQLite 3.54.1, `CGO_ENABLED=0`), single-writer WAL + 4-reader pool, and contentless `cards_fts` (`unicode61`) + `cards_tri` (`trigram`) using `contentless_delete=1`. Derived FTS5 indexes are rebuilt automatically from `cards` if `PRAGMA quick_check` or FTS5 `integrity-check` reports corruption on open.
+- **Zero repo pollution by default:** Per-repository SQLite databases live under `<userDataDir>/webtile/track/repos/<repo-id>.db`, keyed by the canonical git common directory resolved in pure Go (no `git` subprocesses on hooks) so linked git worktrees share one store automatically while freshness stays checkout-local. On both Linux and macOS, `<userDataDir>` defaults to `$XDG_DATA_HOME/webtile/track` or `~/.local/share/webtile/track` (existing stores are never moved silently), while config and cache files follow OS user directories (`~/.config` and `~/.cache` on Linux; `~/Library/Application Support` and `~/Library/Caches` on macOS unless `XDG_CONFIG_HOME`/`XDG_CACHE_HOME` are set). Daemon Unix sockets respect OS `sun_path` limits (`103` bytes on macOS/BSD, `107` bytes on Linux) with an automatic short `0700` fallback directory when the default path is too long.
+- **Pure-Go SQLite + contentless FTS5:** Built with `modernc.org/sqlite` v1.64.0 (SQLite 3.54.1, `CGO_ENABLED=0`), single-writer WAL + 4-reader pool (zero write locks when opening an up-to-date store), local-filesystem validation on Linux and macOS (`statfs`), and contentless `cards_fts` (`unicode61`) + `cards_tri` (`trigram`) using `contentless_delete=1`. Derived FTS5 indexes are rebuilt automatically from `cards` if `PRAGMA quick_check` or FTS5 `integrity-check` reports corruption on open (skipped in read-only `--standalone` opens).
 - **Tiered lookup with strict per-card cutoff:** Exact normalized fingerprints (`fp_app`, `fp_all`) -> structured diagnostic code (`diag_code`) + file/symbol anchor -> `fts5vocab` document-frequency-pruned BM25F (`AND` then `OR`) -> trigram fallback -> 1-hop git co-change boost -> Reciprocal Rank Fusion (`k = 60`) weighted by smoothed Wilson lower bound, tier prior (`verified > draft > mined`), and git freshness (`fresh` / `drifted` / `stale`). Each candidate card must clear the IDF-mass cutoff independently so weak partial hits do not ride along.
 - **Deterministic grounding:** Every `record` verifies repo-relative file anchors, scrubs secrets (regex + Shannon entropy), screens all text fields for prompt-injection patterns (quarantining suspect records), enforces field size caps, and deduplicates by stable `patch_id` or `fp_app`. Imported JSONL files are treated as untrusted teammate input: `tier` is clamped to at most `draft`, outcome counters reset to zero, and every text field is scrubbed and screened.
 

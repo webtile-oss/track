@@ -76,12 +76,12 @@ Every retrieved card is returned inside an explicit untrusted-data framing contr
 
 ### 3.3 Live Episode Tracking & Grounded `record` (`internal/engine`)
 
-- `PostToolUse` on failing shell/test commands opens or updates an in-memory session episode `(repoID, sessionID, command, fp_app, fp_all, rawError, touchedFiles)`.
-- `PostToolUse` on file edits attaches edited files and tracks reverted/undone hunks within the episode as deterministic `dead_ends`.
-- When the same command transitions fail -> pass **with at least one intervening edit** (flaky-run guard L7), the daemon saves a `draft` card (deduped by `patch_id`/`fp_app`) and returns a single compact nudge encouraging the agent to call `record` with causal `root_cause` and `dead_ends`.
+- `PostToolUse` on failing shell/test commands opens or updates a SQLite-persisted session episode `(repoID, sessionID, command, fp_app, fp_all, rawError, touchedFiles, fileBaselines)` that survives daemon restarts and `--standalone` hooks.
+- `PreToolUse` / `PostToolUse` on file edits captures pre-edit baselines, attaches edited files, and tracks reverted/undone hunks within the episode as deterministic `dead_ends`.
+- When the same command transitions fail -> pass **with at least one real non-comment, non-whitespace code diff** (flaky-run guard L7; no-ops, comment-only changes, pure reverts, and doc-only edits leave no draft), the daemon saves a `draft` card (deduped by `patch_id`/`fp_app`) and returns a single compact nudge encouraging the agent to call `record` with causal `root_cause` and `dead_ends`.
 - `record` runs the **Programmatic Grounding Gate**:
-  1. Scrubs secrets (API keys, bearer tokens, PEM blocks, URL credentials, high-entropy strings) via `internal/safety`.
-  2. Screens 7 prompt-injection heuristics; suspicious payloads are quarantined rather than indexed into active recall.
+  1. Scrubs secrets (API keys, bearer tokens, PEM blocks, URL credentials, high-entropy strings; preserves standard exception class names such as `KeyError`) via `internal/safety`.
+  2. Screens hardened cross-field prompt-injection heuristics (delimiter breakouts, homoglyph folding, line-continuation collapsing, subshell fetch patterns, base64 payloads); suspicious payloads are quarantined rather than indexed into active recall, and `<`/`>`/`&` are escaped in CLI precheck and MCP JSON text.
   3. Verifies cited `files` exist inside the repository working tree via `os.OpenRoot` (flags/drops nonexistent or escaping paths).
   4. Enforces strict field character/item caps.
   5. Deduplicates on `patch_id` / `fp_app` or explicitly supersedes prior cards (`supersedes`), never leaving silent contradictions.
@@ -101,11 +101,11 @@ Every retrieved card is returned inside an explicit untrusted-data framing contr
 - Primary engine: `modernc.org/sqlite` v1.64.0 (pure Go, `CGO_ENABLED=0`, SQLite 3.54.1, bundled FTS5) with `modernc.org/libc` version pinned and enforced by `make check-libc-pin`.
 - Isolated behind a thin `database/sql` driver interface so `ncruces/go-sqlite3` remains a drop-in fallback.
 - Operational safety rules (derived from `cznic/sqlite` and `ncruces/go-sqlite3` issue audits):
-  1. Daemon-only file ownership; single writer pool (`SetMaxOpenConns(1)`, `_txlock=immediate`) and bounded read pool (max 4).
-  2. `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`.
-  3. Create parent directory before open; translate SQLite Error 14 (`SQLITE_CANTOPEN`) into actionable diagnostics.
-  4. Refuse WAL on detected network filesystems on Linux (`statfs` magic check; macOS and Windows defer to local-filesystem defaults in v0.1).
-  5. `cards` table is authoritative; `cards_fts` (`content=''`, `contentless_delete=1`, `unicode61`) and `cards_tri` (`content=''`, `contentless_delete=1`, `trigram`) are derived and automatically rebuilt if `PRAGMA quick_check` or FTS5 `integrity-check` fails on open.
+  1. Daemon-only write ownership; single writer pool (`SetMaxOpenConns(1)`, `_txlock=immediate`) and bounded read pool (max 4). Opening an up-to-date schema takes zero write locks; read-only `--standalone` CLI commands open with `mode=ro` (skipping write-based FTS5 checks) so they run inside read-only sandboxes.
+  2. `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`; stale and scar filters execute in SQL before `LIMIT`.
+  3. Create parent directory before open (skipped on read-only open of an existing DB); translate SQLite Error 14 (`SQLITE_CANTOPEN`) and sandbox `EPERM`/`EROFS` errors into actionable diagnostics.
+  4. Refuse WAL on detected network filesystems on Linux and macOS (`statfs` check; Windows defers to local-filesystem defaults). On Linux and macOS, per-repo data defaults to `$XDG_DATA_HOME/webtile/track` or `~/.local/share/webtile/track` (no silent data migration), while config/cache use OS user directories (`~/Library/Application Support` and `~/Library/Caches` on macOS unless `XDG_*` is set).
+  5. `cards` table is authoritative; `cards_fts` (`content=''`, `contentless_delete=1`, `unicode61`) and `cards_tri` (`content=''`, `contentless_delete=1`, `trigram`) are derived and automatically rebuilt if `PRAGMA quick_check` or FTS5 `integrity-check` fails on open. Freshness verdicts are computed live per checkout without writing worktree-specific staleness back to the shared database.
 
 ### 4.2 Tiered Retrieval & Strict Cutoff
 
@@ -123,15 +123,16 @@ Lookup executes tiers in order and exits early on authoritative hits:
 
 ### 5.1 Shared Daemon (`internal/daemon`)
 
-- Default socket: `$XDG_RUNTIME_DIR/webtile/track/daemon.sock` (fallback `<userCacheDir>/webtile/track/daemon.sock`, `0600` in a `0700` dir).
+- Default socket: `$XDG_RUNTIME_DIR/webtile/track/daemon.sock` (or owner-verified `/run/user/<uid>/webtile/track/daemon.sock` on Linux, fallback `<userCacheDir>/webtile/track/daemon.sock`, `0600` in a `0700` dir). Enforces OS `sun_path` limits (`103` bytes on macOS/BSD, `107` bytes on Linux), falling back automatically to a short hashed `0700` temp directory when the default exceeds the limit and exiting `2` on an explicit oversized `--socket`.
 - Default listener: Unix socket only (`--listen off`) on Linux and macOS; loopback TCP (`127.0.0.1:4245`) on Windows.
+- Environment isolation: detached daemon startup scrubs harness session temp overrides (such as Pi `bwrap` session temp variables) and points `TMPDIR`/`GOTMPDIR` to `<cache>/webtile/track/tmp`.
 - Authentication & DNS-rebinding: `Host` and `Origin` allowlist validation; **all** TCP listeners (including loopback `127.0.0.1:4245`) require Bearer authentication on `/v1/*` and `/mcp` using an explicit `--auth-token`/`WEBTILE_TRACK_AUTH_TOKEN` or an auto-generated `0600` per-user token at `<userDataDir>/webtile/track/token`, plus mutual server authentication via `HMAC-SHA256` challenge-response on `GET /healthz?nonce=...` before clients send any token or payload. Non-loopback TCP refuses to start without an explicit token. Unix socket connections are authenticated by `0600` OS socket permissions.
-- Lifecycle: file-locked detached autostart, 30-minute idle shutdown, graceful drain, and automatic reconnect + keepalive from stdio MCP proxies.
-- HTTP endpoints: `GET /healthz` (`service: "webtile-track"`), `POST /v1/lookup`, `POST /v1/record`, `POST /v1/feedback`, `POST /v1/inspect`, `POST /v1/precheck`, `POST /v1/hook/event`, `POST /v1/mine`, `POST /v1/export`, `POST /v1/import`, `GET|POST /v1/status`, `POST /v1/shutdown`, and Streamable HTTP MCP on `/mcp`.
+- Lifecycle: file-locked detached autostart, 30-minute idle shutdown, graceful drain, lazy connection on first MCP `tools/call`, and automatic reconnect + keepalive once connected.
+- HTTP endpoints: `GET /healthz` (`service: "webtile-track"`), `POST /v1/lookup`, `POST /v1/record`, `POST /v1/feedback`, `POST /v1/inspect`, `POST /v1/precheck`, `POST /v1/hook/event` (up to 8 MiB request body), `POST /v1/mine`, `POST /v1/export`, `POST /v1/import`, `GET|POST /v1/status`, `POST /v1/shutdown`, and Streamable HTTP MCP on `/mcp`.
 
 ### 5.2 Native MCP Server (`internal/mcpserver`)
 
-Server identity: `webtile-track` (`Webtile Track`), using `github.com/modelcontextprotocol/go-sdk v1.9.0` with strict closed JSON schemas and 5 focused tools:
+Server identity: `webtile-track` (`Webtile Track`), using `github.com/modelcontextprotocol/go-sdk v1.9.0` with strict closed JSON schemas, lazy daemon startup (first `tools/call` only), front-loaded initialization instructions (all 5 tools within the first 220 characters), HTML-escaped JSON text with matching `structuredContent`, and 5 focused tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -143,18 +144,19 @@ Server identity: `webtile-track` (`Webtile Track`), using `github.com/modelconte
 
 ### 5.3 Silent-Unless-Hit Harness Hooks (`webtile-track hook`)
 
-Supports `--harness claude|codex|pi|opencode|generic` and `--phase pre|post`:
+Supports `--harness claude|agy|codex|pi|opencode|generic` and `--phase pre|post|pre-invoke`:
 
-- **`pre` (Edit/Write `PreToolUse`):** Runs `precheck` on target file(s). Emits compact `additionalContext` **only** when active `dead_ends` or high-confidence scars exist; emits nothing otherwise. Never returns `decision: "block"`.
+- Streaming JSON decode reads large hook payloads (>1 MiB, up to 32 MiB) without truncation or 413 errors, skipping oversized edit diff blobs while keeping head+tail command output and exact file paths (including `notebook_path` / `NotebookEdit` and Antigravity edit tools).
+- **`pre` (Edit/Write `PreToolUse`):** Runs `precheck` on target file(s) and captures pre-edit baselines. Emits compact `additionalContext` **only** when active `dead_ends` or high-confidence scars exist; emits nothing otherwise. Never returns `decision: "block"`.
 - **`post` (Bash/Edit `PostToolUse`, and Claude Code `PostToolUseFailure` for Bash):**
-  - On failing command (exit != 0): extracts signature, updates active episode, runs `lookup`; injects 1 compact Pattern Card **only** if a `verified` (or exact-fingerprint `draft`) match clears the cutoff. Silent on miss. A failure lookup is strict: the card must contain every distinctive term of the failure and share an anchor with it, so a failure that no card describes stays silent.
-  - Exit status per harness: Claude Code Bash results carry none, so a `PostToolUseFailure` event is a failure (the code is read from its `Exit code N` text) and an uninterrupted `PostToolUse` Bash result is a pass; Antigravity reports it in the `run_command` result, or in the transcript record of exactly that step (`transcript_full.jsonl` and the step's `output.txt` when the compact record was cut); Pi reports it in `structuredContent.exit_code`; Codex sends none, so for `Bash` only it is read from the session rollout named by `transcript_path`, and a Codex result with no rollout (an ephemeral session) is answered by a read-only lookup that injects a card only for the exact failure it records.
+  - On failing command (exit != 0): extracts signature (skipping Go source parsing on hooks and resolving `.git`/`HEAD` in pure Go), updates active episode, runs `lookup`; injects 1 compact Pattern Card **only** if a trusted `verified` (or exact-fingerprint `draft`) match clears the cutoff and is not downvoted. Silent on miss. A failure lookup is strict: the card must contain every distinctive term of the failure and share an anchor with it, so a failure that no card describes stays silent.
+  - Exit status per harness: Claude Code Bash results carry none, so a `PostToolUseFailure` event is a failure (the code is read from its `Exit code N` text) and an uninterrupted `PostToolUse` Bash result is a pass; Antigravity reports it in the `run_command` result, or in the transcript record of exactly that step (`transcript_full.jsonl` and the step's `output.txt` when the compact record was cut), and stages cards atomically with file locking for `PreInvocation` (`metadata.user_markdown`); Pi reports it in `structuredContent.exit_code` and `structuredContent.output` via the managed `webtile-track.ts` extension (which preserves `structuredContent` on `tool_result`); Codex sends none, so for `Bash` only it is read from the session rollout named by `transcript_path`, and a Codex result with no rollout (an ephemeral session) is answered by a read-only lookup that injects a card only for the exact failure it records.
   - On edit: attaches touched files to active episode (silent).
-  - On command transitioning fail -> pass after >= 1 edit: saves `draft` card and emits a single 2-line nudge inviting the agent to call `record` with `root_cause` and `dead_ends`.
+  - On command transitioning fail -> pass after a real non-comment, non-whitespace code diff: saves `draft` card and emits a single 2-line nudge inviting the agent to call `record` with `root_cause` and `dead_ends`.
 
-### 5.4 CLI (`cmd/webtile-track`)
+### 5.4 CLI, Setup & Read-Only Harness Scan (`cmd/webtile-track`, `internal/harnesscan`)
 
-Subcommands: `mcp`, `serve`, `stop`, `status`, `doctor`, `hook`, `lookup`, `record`, `feedback`, `inspect`, `precheck`, `mine`, `export`, `import`, `eval`, `setup`, `update`, `version`.
+Subcommands: `mcp`, `serve`, `stop`, `status`, `doctor [--json]`, `hook`, `lookup`, `record`, `feedback`, `inspect`, `precheck`, `mine`, `export`, `import`, `eval`, `setup`, `update`, `version`. `setup`, `setup --undo`, and `doctor` use the shared read-only, zero-subprocess `internal/harnesscan` scanner (surfaced in `doctor --json` under `scan`) so inspection never spawns harness CLIs, never mutates `$HOME`, and never starts daemons. `setup` writes `0644` skill files, installs the managed Pi extension on `--hooks on`, forwards `XDG_*` via Codex `env_vars` through symlinked `config.toml`, respects `CODEX_HOME` and relative config-dir overrides, preserves Codex `hooks.json` slot order, and registers stable absolute binary paths on macOS.
 
 ---
 

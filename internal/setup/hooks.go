@@ -71,6 +71,7 @@ var jsonHookHarnesses = []jsonHookHarness{
 	{
 		name:        "codex",
 		bin:         "codex",
+		envDirVar:   "CODEX_HOME",
 		dir:         ".codex",
 		file:        "hooks.json",
 		preMatcher:  "apply_patch|Edit|Write",
@@ -103,18 +104,26 @@ func harnessSelected(tools []setupTool, name string) bool {
 }
 
 // planHooks plans silent-hook wiring for the selected harnesses. With wire set it plans the hooks to add and
-// prints the commands for harnesses setup cannot write. With wire unset it plans the removal of the hooks setup
-// owns.
-func (r setupRun) planHooks(tools []setupTool, wire bool) []setupPlan {
+// prints the commands for harnesses setup cannot write, skipping any harness that setup skipped. With wire unset
+// it plans the removal of the hooks setup owns.
+func (r setupRun) planHooks(tools []setupTool, skipped map[string]bool, wire bool) []setupPlan {
 	var plans []setupPlan
 	for _, h := range jsonHookHarnesses {
 		if harnessSelected(tools, h.name) {
-			plans = append(plans, r.planJSONHook(h, wire))
+			plans = append(plans, r.planJSONHook(h, wire, skipped[h.name]))
 		}
 	}
 	if wire {
 		for _, name := range manualHookHarnesses {
 			if harnessSelected(tools, name) {
+				if skipped[name] {
+					plans = append(plans, setupPlan{
+						label:  harnessLabel(name) + " hooks",
+						state:  setupSkipped,
+						detail: name + " is not installed",
+					})
+					continue
+				}
 				plans = append(plans, r.manualHookPlan(name))
 			}
 		}
@@ -124,8 +133,13 @@ func (r setupRun) planHooks(tools []setupTool, wire bool) []setupPlan {
 
 // planJSONHook plans the webtile-track handlers in one harness's JSON settings file. Entries that setup does
 // not own are never changed.
-func (r setupRun) planJSONHook(h jsonHookHarness, wire bool) setupPlan {
+func (r setupRun) planJSONHook(h jsonHookHarness, wire, skipped bool) setupPlan {
 	p := setupPlan{label: harnessLabel(h.name) + " hooks"}
+	if wire && skipped {
+		p.state = setupSkipped
+		p.detail = h.bin + " is not installed"
+		return p
+	}
 	dir := ""
 	if h.envDirVar != "" {
 		dir = r.envConfigDir(h.envDirVar)
@@ -139,13 +153,6 @@ func (r setupRun) planJSONHook(h jsonHookHarness, wire bool) setupPlan {
 		dir = filepath.Join(r.env.Home, h.dir)
 	}
 	path := filepath.Join(dir, h.file)
-	if wire {
-		if _, err := r.env.lookPath(h.bin); err != nil && !isDir(dir) {
-			p.state = setupSkipped
-			p.detail = h.bin + " is not on PATH and " + dir + " does not exist"
-			return p
-		}
-	}
 	file, err := loadJSONDoc(path)
 	if err != nil {
 		return failedPlan(p, err.Error())

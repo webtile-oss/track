@@ -2,6 +2,7 @@ package setup
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -47,18 +48,28 @@ func withMCPServer(doc map[string]any, entry map[string]any) (map[string]any, er
 }
 
 // planCursor plans the Cursor ~/.cursor/mcp.json registration. Cursor has no CLI, so setup edits the file
-// directly, and only when the ~/.cursor folder already exists.
+// directly, and only when the ~/.cursor folder already exists and is not a symlink.
 func (r setupRun) planCursor(tool setupTool) setupPlan {
 	p := setupPlan{label: tool.label, next: tool.next}
+	if h := r.scan.Harness("cursor"); h != nil {
+		p.notes = planNotes(h)
+	}
 	if r.env.Home == "" {
 		p.state = setupSkipped
-		p.detail = "the home directory is unknown, so the Cursor configuration cannot be found"
+		p.detail = tool.bin + " is not on PATH and the home directory is unknown, so the Cursor configuration cannot be found"
 		return p
 	}
 	dir := filepath.Join(r.env.Home, ".cursor")
-	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return failedPlan(p, fmt.Sprintf("refusing symlink directory %s", dir))
+		}
+		if !info.IsDir() {
+			return failedPlan(p, fmt.Sprintf("%s is not a directory", dir))
+		}
+	} else {
 		p.state = setupSkipped
-		p.detail = dir + " does not exist"
+		p.detail = tool.bin + " is not on PATH and " + dir + " does not exist"
 		return p
 	}
 	path := cursorMCPPath(r.env.Home)
@@ -82,6 +93,14 @@ func (r setupRun) planCursor(tool setupTool) setupPlan {
 		return p
 	}
 	if registered {
+		if h := r.scan.Harness("cursor"); h != nil {
+			if reason := brokenEntryReason(h.User(), r.env.goos()); reason != "" {
+				p.state, p.verb = setupChange, "update"
+				p.detail = "the registered entry in " + path + " is replaced: " + reason
+				p.steps = []setupStep{r.jsonServerStep(path, cursorEntry(r.command), "update "+setupServerName+" in "+path)}
+				return p
+			}
+		}
 		p.state = setupUnchanged
 		p.detail = "already added to " + path + ", not touched"
 		return p
@@ -112,15 +131,4 @@ func (r setupRun) jsonServerStep(path string, entry map[string]any, show string)
 			return err
 		},
 	}
-}
-
-// cursorInstalled reports whether the Cursor configuration folder exists under home.
-func cursorInstalled(home string) bool {
-	return home != "" && isDir(filepath.Join(home, ".cursor"))
-}
-
-// isDir reports whether path exists and is a directory.
-func isDir(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
 }

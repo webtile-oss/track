@@ -18,31 +18,171 @@ import (
 	"github.com/webtile-oss/track/internal/brand"
 )
 
-// fakeHarness stands in for the claude, codex, pi, and opencode CLIs. It keeps one MCP server table per CLI and
-// records every command, so tests can assert both state and the commands setup ran.
+// recordedCmd records one CLI command invoked by setup during a test.
+type recordedCmd struct {
+	dir     string
+	bin     string
+	args    []string
+	environ []string
+}
+
+// fakeHarness stands in for the claude, agy, codex, grok, pi, and opencode CLIs. It writes the real
+// harness config files under home (respecting config-dir overrides in environ) so harnesscan inspects
+// genuine on-disk state, while recording every CLI command for assertions.
 type fakeHarness struct {
-	// servers maps a CLI name to its registered server names and their commands.
-	servers map[string]map[string]string
-	// versions maps a CLI name to the output of "--version".
-	versions map[string]string
-	// calls records each command as "<cli> <args...>" in run order.
-	calls []string
+	t               *testing.T
+	home            string
+	cwd             string
+	envVars         map[string]string
+	servers         map[string]map[string]fakeServerEntry
+	versions        map[string]string
+	opencodeRejects func(bin string) string
+	calls           []string
+	cmds            []recordedCmd
+}
+
+type fakeServerEntry struct {
+	command  string
+	exposure string
 }
 
 // newFakeHarness returns a fake with no registrations and an opencode version that supports non-interactive add.
-func newFakeHarness() *fakeHarness {
+func newFakeHarness(t *testing.T, home, cwd string, envVars map[string]string) *fakeHarness {
+	t.Helper()
 	return &fakeHarness{
-		servers:  map[string]map[string]string{},
+		t:        t,
+		home:     home,
+		cwd:      cwd,
+		envVars:  envVars,
+		servers:  map[string]map[string]fakeServerEntry{},
 		versions: map[string]string{"opencode": "opencode 2.4.0"},
 	}
 }
 
-// seed registers name for cli with command, as if an earlier run or another Webtile product had added it.
-func (f *fakeHarness) seed(cli, name, command string) {
-	if f.servers[cli] == nil {
-		f.servers[cli] = map[string]string{}
+func envLookup(environ []string) func(string) string {
+	return func(key string) string {
+		prefix := key + "="
+		for _, kv := range environ {
+			if strings.HasPrefix(kv, prefix) {
+				return kv[len(prefix):]
+			}
+		}
+		return ""
 	}
-	f.servers[cli][name] = command
+}
+
+func (f *fakeHarness) configFileFor(cli string, getenv func(string) string) string {
+	dirOr := func(name, fallback string) string {
+		if v := strings.TrimSpace(getenv(name)); v != "" {
+			if !filepath.IsAbs(v) && f.cwd != "" {
+				return filepath.Join(f.cwd, v)
+			}
+			return v
+		}
+		return fallback
+	}
+	switch cli {
+	case "claude":
+		if v := strings.TrimSpace(getenv("CLAUDE_CONFIG_DIR")); v != "" {
+			if !filepath.IsAbs(v) && f.cwd != "" {
+				v = filepath.Join(f.cwd, v)
+			}
+			return filepath.Join(v, ".claude.json")
+		}
+		return filepath.Join(f.home, ".claude.json")
+	case "agy":
+		return filepath.Join(f.home, ".gemini", "config", "mcp_config.json")
+	case "codex":
+		return filepath.Join(dirOr("CODEX_HOME", filepath.Join(f.home, ".codex")), "config.toml")
+	case "grok":
+		return filepath.Join(f.home, ".grok", "config.toml")
+	case "pi":
+		return filepath.Join(dirOr("PI_CODING_AGENT_DIR", filepath.Join(f.home, ".pi", "agent")), "mcp.json")
+	case "opencode":
+		base := dirOr("XDG_CONFIG_HOME", filepath.Join(f.home, ".config"))
+		return filepath.Join(base, "opencode", "opencode.json")
+	default:
+		f.t.Fatalf("no config file for %q", cli)
+		return ""
+	}
+}
+
+func (f *fakeHarness) configFile(cli string) string {
+	return f.configFileFor(cli, func(k string) string { return f.envVars[k] })
+}
+
+func (f *fakeHarness) syncConfig(cli string, getenv func(string) string) {
+	f.t.Helper()
+	path := f.configFileFor(cli, getenv)
+	entries := f.servers[cli]
+	names := make([]string, 0, len(entries))
+	for name := range entries {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		f.t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	var content string
+	switch cli {
+	case "claude", "agy":
+		servers := make(map[string]any, len(names))
+		for _, name := range names {
+			servers[name] = map[string]any{"command": entries[name].command, "args": []string{"mcp"}}
+		}
+		raw, err := json.Marshal(map[string]any{"mcpServers": servers})
+		if err != nil {
+			f.t.Fatalf("marshal %s: %v", cli, err)
+		}
+		content = string(raw) + "\n"
+	case "pi":
+		servers := make(map[string]any, len(names))
+		for _, name := range names {
+			obj := map[string]any{"command": entries[name].command, "args": []string{"mcp"}}
+			if entries[name].exposure != "" {
+				obj["exposure"] = entries[name].exposure
+			}
+			servers[name] = obj
+		}
+		raw, err := json.Marshal(map[string]any{"mcpServers": servers})
+		if err != nil {
+			f.t.Fatalf("marshal pi: %v", err)
+		}
+		content = string(raw) + "\n"
+	case "codex", "grok":
+		var b strings.Builder
+		for _, name := range names {
+			fmt.Fprintf(&b, "[mcp_servers.%s]\ncommand = %q\nargs = [\"mcp\"]\n\n", name, entries[name].command)
+		}
+		content = b.String()
+	case "opencode":
+		servers := make(map[string]any, len(names))
+		for _, name := range names {
+			servers[name] = map[string]any{"type": "local", "command": []string{entries[name].command, "mcp"}}
+		}
+		raw, err := json.Marshal(map[string]any{"mcp": map[string]any{"servers": servers}})
+		if err != nil {
+			f.t.Fatalf("marshal opencode: %v", err)
+		}
+		content = string(raw) + "\n"
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		f.t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+// seed registers name for cli with command and writes the corresponding harness config file.
+func (f *fakeHarness) seed(cli, name, command string) {
+	f.seedWithEnv(cli, name, command, "", func(k string) string { return f.envVars[k] })
+}
+
+func (f *fakeHarness) seedWithEnv(cli, name, command, exposure string, getenv func(string) string) {
+	if f.servers[cli] == nil {
+		f.servers[cli] = map[string]fakeServerEntry{}
+	}
+	f.servers[cli][name] = fakeServerEntry{command: command, exposure: exposure}
+	f.syncConfig(cli, getenv)
 }
 
 // has reports whether cli has name registered.
@@ -63,40 +203,37 @@ func (f *fakeHarness) mutations() int {
 }
 
 // run implements Env.RunCommand by dispatching on the executable's base name.
-func (f *fakeHarness) run(_ context.Context, _, bin string, args []string) (CommandResult, error) {
+func (f *fakeHarness) run(_ context.Context, dir, bin string, args, environ []string) (CommandResult, error) {
 	cli := filepath.Base(bin)
 	f.calls = append(f.calls, cli+" "+strings.Join(args, " "))
+	f.cmds = append(f.cmds, recordedCmd{dir: dir, bin: bin, args: slices.Clone(args), environ: slices.Clone(environ)})
+	getenv := envLookup(environ)
 	switch cli {
 	case "claude":
-		return f.claude(args), nil
+		return f.claude(args, getenv), nil
+	case "agy":
+		return f.jsonCLI("agy", args, getenv), nil
 	case "codex":
-		return f.codex(args), nil
+		return f.jsonCLI("codex", args, getenv), nil
 	case "grok":
-		return f.jsonCLI("grok", args, false), nil
+		return f.jsonCLI("grok", args, getenv), nil
 	case "pi":
-		return f.pi(args), nil
+		return f.pi(args, getenv), nil
 	case "opencode":
-		return f.opencode(args), nil
+		return f.opencode(bin, args, getenv), nil
 	default:
 		return CommandResult{Stderr: "unexpected executable " + cli, ExitCode: 127}, nil
 	}
 }
 
-// claude answers the claude mcp subcommands that setup uses. Only user scope is modelled.
-func (f *fakeHarness) claude(args []string) CommandResult {
+func (f *fakeHarness) claude(args []string, getenv func(string) string) CommandResult {
 	switch {
-	case len(args) == 3 && args[0] == "mcp" && args[1] == "get":
-		cmd, ok := f.servers["claude"][args[2]]
-		if !ok {
-			return CommandResult{Stderr: fmt.Sprintf("No MCP server named %q found", args[2]), ExitCode: 1}
-		}
-		return CommandResult{Stdout: args[2] + ":\n  Scope: User config (available in all your projects)\n  Command: " + cmd + "\n"}
 	case len(args) >= 6 && args[0] == "mcp" && args[1] == "add" && args[2] == "--scope" && args[3] == "user":
 		name := args[4]
 		if f.has("claude", name) {
 			return CommandResult{Stderr: name + " already exists in user config", ExitCode: 1}
 		}
-		f.seed("claude", name, addedCommand(args))
+		f.seedWithEnv("claude", name, addedCommand(args), "", getenv)
 		return CommandResult{Stdout: "Added stdio MCP server " + name + "\n"}
 	case len(args) == 5 && args[0] == "mcp" && args[1] == "remove" && args[2] == "--scope" && args[3] == "user":
 		name := args[4]
@@ -104,28 +241,39 @@ func (f *fakeHarness) claude(args []string) CommandResult {
 			return CommandResult{Stderr: fmt.Sprintf("No MCP server named %q in user scope", name), ExitCode: 1}
 		}
 		delete(f.servers["claude"], name)
+		f.syncConfig("claude", getenv)
 		return CommandResult{Stdout: "Removed MCP server " + name + "\n"}
 	}
 	return CommandResult{Stderr: "unexpected claude arguments: " + strings.Join(args, " "), ExitCode: 2}
 }
 
-// codex answers the codex mcp subcommands that setup uses.
-func (f *fakeHarness) codex(args []string) CommandResult {
-	return f.jsonCLI("codex", args, false)
-}
-
-// pi answers the pi mcp subcommands that setup uses. Its list reports the global scope.
-func (f *fakeHarness) pi(args []string) CommandResult {
-	return f.jsonCLI("pi", args, true)
-}
-
-// jsonCLI answers the list, add, and remove subcommands shared by codex and pi.
-func (f *fakeHarness) jsonCLI(cli string, args []string, scoped bool) CommandResult {
+func (f *fakeHarness) pi(args []string, getenv func(string) string) CommandResult {
 	switch {
-	case len(args) == 3 && args[0] == "mcp" && args[1] == "list" && args[2] == "--json":
-		return CommandResult{Stdout: f.listJSON(cli, scoped)}
 	case len(args) >= 4 && args[0] == "mcp" && args[1] == "add":
-		f.seed(cli, args[2], addedCommand(args))
+		exposure := ""
+		for i, a := range args {
+			if a == "--exposure" && i+1 < len(args) {
+				exposure = args[i+1]
+			}
+		}
+		f.seedWithEnv("pi", args[2], addedCommand(args), exposure, getenv)
+		return CommandResult{Stdout: "Added " + args[2] + "\n"}
+	case len(args) == 3 && args[0] == "mcp" && args[1] == "remove":
+		name := args[2]
+		if !f.has("pi", name) {
+			return CommandResult{Stderr: fmt.Sprintf("No global MCP server named %q", name), ExitCode: 1}
+		}
+		delete(f.servers["pi"], name)
+		f.syncConfig("pi", getenv)
+		return CommandResult{Stdout: "Removed " + name + "\n"}
+	}
+	return CommandResult{Stderr: "pi: unexpected arguments: " + strings.Join(args, " "), ExitCode: 2}
+}
+
+func (f *fakeHarness) jsonCLI(cli string, args []string, getenv func(string) string) CommandResult {
+	switch {
+	case len(args) >= 4 && args[0] == "mcp" && args[1] == "add":
+		f.seedWithEnv(cli, args[2], addedCommand(args), "", getenv)
 		return CommandResult{Stdout: "Added " + args[2] + "\n"}
 	case len(args) == 3 && args[0] == "mcp" && args[1] == "remove":
 		name := args[2]
@@ -133,51 +281,29 @@ func (f *fakeHarness) jsonCLI(cli string, args []string, scoped bool) CommandRes
 			return CommandResult{Stderr: fmt.Sprintf("No MCP server named '%s' found", name), ExitCode: 1}
 		}
 		delete(f.servers[cli], name)
+		f.syncConfig(cli, getenv)
 		return CommandResult{Stdout: "Removed " + name + "\n"}
 	}
 	return CommandResult{Stderr: cli + ": unexpected arguments: " + strings.Join(args, " "), ExitCode: 2}
 }
 
-// listJSON encodes cli's registrations as the JSON server list that setup parses.
-func (f *fakeHarness) listJSON(cli string, scoped bool) string {
-	names := make([]string, 0, len(f.servers[cli]))
-	for name := range f.servers[cli] {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	entries := make([]map[string]string, 0, len(names))
-	for _, name := range names {
-		entry := map[string]string{"name": name}
-		if scoped {
-			entry["scope"] = "global"
-		}
-		entries = append(entries, entry)
-	}
-	data, err := json.Marshal(entries)
-	if err != nil {
-		return "[]"
-	}
-	return string(data)
-}
-
-// opencode answers the opencode subcommands that setup uses.
-func (f *fakeHarness) opencode(args []string) CommandResult {
+func (f *fakeHarness) opencode(bin string, args []string, getenv func(string) string) CommandResult {
 	switch {
 	case len(args) == 1 && args[0] == "--version":
 		return CommandResult{Stdout: f.versions["opencode"] + "\n"}
-	case len(args) == 2 && args[0] == "mcp" && args[1] == "list":
-		var b strings.Builder
-		names := make([]string, 0, len(f.servers["opencode"]))
-		for name := range f.servers["opencode"] {
-			names = append(names, name)
+	case len(args) >= 2 && args[0] == "debug" && args[1] == "config":
+		if f.opencodeRejects != nil {
+			if msg := f.opencodeRejects(bin); msg != "" {
+				return CommandResult{Stderr: msg, ExitCode: 1}
+			}
 		}
-		slices.Sort(names)
-		for _, name := range names {
-			fmt.Fprintf(&b, "  %s  local\n", name)
+		data, err := os.ReadFile(f.configFileFor("opencode", getenv))
+		if err != nil {
+			return CommandResult{Stdout: `{"mcp":{}}`}
 		}
-		return CommandResult{Stdout: b.String()}
+		return CommandResult{Stdout: string(data)}
 	case len(args) >= 4 && args[0] == "mcp" && args[1] == "add":
-		f.seed("opencode", args[2], addedCommand(args))
+		f.seedWithEnv("opencode", args[2], addedCommand(args), "", getenv)
 		return CommandResult{Stdout: "Added " + args[2] + "\n"}
 	}
 	return CommandResult{Stderr: "unexpected opencode arguments: " + strings.Join(args, " "), ExitCode: 2}
@@ -195,14 +321,17 @@ func addedCommand(args []string) string {
 
 // testSetup bundles an isolated Env, its fake harness CLIs, and the directories it uses.
 type testSetup struct {
-	env  Env
-	fake *fakeHarness
-	// home is the fake user's home directory, cwd the project folder, and cfg the user config directory.
-	home string
-	cwd  string
-	cfg  string
-	// tty holds the answers the fake terminal returns. Nil means no controlling terminal.
-	tty *string
+	env     Env
+	fake    *fakeHarness
+	home    string
+	cwd     string
+	cfg     string
+	cache   string
+	binDir  string
+	exePath string
+	envVars map[string]string
+	onPath  map[string]string
+	tty     *string
 }
 
 // newTestSetup builds an Env rooted in t.TempDir(). Only the CLIs named in available are on PATH; webtile-track
@@ -210,41 +339,61 @@ type testSetup struct {
 func newTestSetup(t *testing.T, available ...string) *testSetup {
 	t.Helper()
 	root := t.TempDir()
-	ts := &testSetup{
-		fake: newFakeHarness(),
-		home: filepath.Join(root, "home"),
-		cwd:  filepath.Join(root, "project"),
-		cfg:  filepath.Join(root, "config"),
-	}
+	home := filepath.Join(root, "home")
+	cwd := filepath.Join(root, "project")
+	cfg := filepath.Join(root, "config")
 	cache := filepath.Join(root, "cache")
 	binDir := filepath.Join(root, "bin")
-	for _, dir := range []string{ts.home, ts.cwd, ts.cfg, cache, binDir} {
+	for _, dir := range []string{home, cwd, cfg, cache, binDir} {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
 		}
 	}
 	exe := filepath.Join(binDir, brand.BinaryName)
-	writeTestFile(t, exe, "fake webtile-track binary")
-	avail := map[string]bool{}
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // G306: fake executable in t.TempDir.
+		t.Fatalf("write %s: %v", exe, err)
+	}
+	onPath := map[string]string{brand.BinaryName: exe}
 	for _, name := range available {
-		avail[name] = true
+		p := filepath.Join(binDir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // G306: fake executable in t.TempDir.
+			t.Fatalf("write %s: %v", p, err)
+		}
+		onPath[name] = p
+	}
+	envVars := map[string]string{"PATH": binDir}
+	ts := &testSetup{
+		fake:    newFakeHarness(t, home, cwd, envVars),
+		home:    home,
+		cwd:     cwd,
+		cfg:     cfg,
+		cache:   cache,
+		binDir:  binDir,
+		exePath: exe,
+		envVars: envVars,
+		onPath:  onPath,
 	}
 	ts.env = Env{
 		Home:          ts.home,
 		UserConfigDir: func() (string, error) { return ts.cfg, nil },
-		UserCacheDir:  func() (string, error) { return cache, nil },
+		UserCacheDir:  func() (string, error) { return ts.cache, nil },
 		Cwd:           ts.cwd,
-		Getenv:        func(string) string { return "" },
-		LookPath: func(file string) (string, error) {
-			if file == brand.BinaryName {
-				return exe, nil
+		Getenv:        func(k string) string { return ts.envVars[k] },
+		Environ: func() []string {
+			out := make([]string, 0, len(ts.envVars))
+			for k, v := range ts.envVars {
+				out = append(out, k+"="+v)
 			}
-			if avail[file] {
-				return filepath.Join(binDir, file), nil
+			return out
+		},
+		GOOS: "linux",
+		LookPath: func(file string) (string, error) {
+			if p, ok := ts.onPath[file]; ok {
+				return p, nil
 			}
 			return "", exec.ErrNotFound
 		},
-		Executable: func() (string, error) { return exe, nil },
+		Executable: func() (string, error) { return ts.exePath, nil },
 		Argv0:      brand.BinaryName,
 		Euid:       1000,
 		OpenTerminal: func() (io.ReadCloser, error) {

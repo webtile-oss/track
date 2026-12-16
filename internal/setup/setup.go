@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/webtile-oss/track/internal/brand"
+	"github.com/webtile-oss/track/internal/harnesscan"
 )
 
 // Process exit codes returned by Run.
@@ -94,20 +95,26 @@ func (r CommandResult) describe(reason string) error {
 	return fmt.Errorf("%s: %s", reason, text)
 }
 
-// Env supplies host hooks read and called by Run and CheckHarnesses. DefaultEnv returns the real host; tests
-// supply an isolated Env backed by t.TempDir().
+// Env supplies host hooks read and called by Run, InspectHarnesses, and CheckHarnesses. DefaultEnv returns the
+// real host; tests supply an isolated Env backed by t.TempDir().
 type Env struct {
 	// Home is the user's home directory, holding agent skills folders, Claude Code and Codex settings, and Cursor's config.
 	Home string
 	// UserConfigDir returns the user's configuration directory, as os.UserConfigDir does.
 	UserConfigDir func() (string, error)
 	// UserCacheDir returns the user's cache directory, as os.UserCacheDir does. Setup creates its isolated empty
-	// working directory under <cache>/webtile/track so project config never leaks into harness commands.
+	// working directory under <cache>/webtile/track lazily only when a harness CLI command is actually executed so
+	// project config never leaks into harness commands.
 	UserCacheDir func() (string, error)
-	// Cwd is the caller's working directory, used for project-scope skills and folder checks.
+	// Cwd is the caller's working directory, used to resolve relative config-dir variables, detect other-scope entries,
+	// and place project skills.
 	Cwd string
 	// Getenv reads an environment variable, as os.Getenv does.
 	Getenv func(string) string
+	// Environ returns the environment as KEY=value entries, as os.Environ does. Nil means os.Environ.
+	Environ func() []string
+	// GOOS is the target operating system name, as runtime.GOOS reports it. Empty means runtime.GOOS.
+	GOOS string
 	// LookPath resolves a command name on PATH, as exec.LookPath does.
 	LookPath func(string) (string, error)
 	// Executable returns the path of the running binary, as os.Executable does.
@@ -120,8 +127,10 @@ type Env struct {
 	OpenTerminal func() (io.ReadCloser, error)
 	// Now returns the current time, used to timestamp configuration backups.
 	Now func() time.Time
-	// RunCommand executes a harness CLI binary with args in dir and returns its captured output.
-	RunCommand func(ctx context.Context, dir, bin string, args []string) (CommandResult, error)
+	// RunCommand executes a harness CLI binary with args in dir using environ and returns its captured output.
+	// Setup runs a harness CLI only to apply add/remove, check opencode's version right before add, or verify
+	// opencode config after add — never during planning, doctor, dry-run, or no-op undo.
+	RunCommand func(ctx context.Context, dir, bin string, args, environ []string) (CommandResult, error)
 }
 
 // DefaultEnv returns an Env backed by the real host operating system.
@@ -144,6 +153,8 @@ func DefaultEnv() Env {
 		UserCacheDir:  os.UserCacheDir,
 		Cwd:           cwd,
 		Getenv:        os.Getenv,
+		Environ:       os.Environ,
+		GOOS:          runtime.GOOS,
 		LookPath:      exec.LookPath,
 		Executable:    os.Executable,
 		Argv0:         argv0,
@@ -210,33 +221,38 @@ func (e Env) now() time.Time {
 	return e.Now()
 }
 
-// runCommand runs a harness CLI through Env.RunCommand, falling back to defaultRunCommand.
+// runCommand runs a harness CLI through Env.RunCommand with the scrubbed child environment.
 func (e Env) runCommand(ctx context.Context, dir, bin string, args []string) (CommandResult, error) {
-	if e.RunCommand == nil {
-		return defaultRunCommand(ctx, dir, bin, args)
+	run := e.RunCommand
+	if run == nil {
+		run = defaultRunCommand
 	}
-	return e.RunCommand(ctx, dir, bin, args)
+	return run(ctx, dir, bin, args, e.childEnv())
 }
 
-// HarnessStatus reports whether webtile-track is connected to one agent harness. CheckHarnesses returns one per
-// harness for diagnostic commands such as `webtile-track doctor`.
+// HarnessStatus reports whether webtile-track is connected to one agent harness. InspectHarnesses and
+// CheckHarnesses return one per harness for diagnostic commands such as `webtile-track doctor`.
 type HarnessStatus struct {
-	// Name is the --harness identifier ("claude", "codex", "cursor", "pi", or "opencode").
+	// Name is the --harness identifier ("claude", "agy", "codex", "grok", "pi", or "opencode").
 	Name string
 	// Label is the human-readable harness name.
 	Label string
 	// Installed reports whether the harness CLI (or Cursor's configuration folder) was found.
 	Installed bool
-	// Connected reports whether webtile-track is registered in the harness's managed scope.
+	// Connected reports whether webtile-track is registered and runnable in the harness's managed scope.
 	Connected bool
 	// OtherScope names another scope that holds webtile-track, such as "local" or "project".
 	OtherScope string
-	// Via describes how the harness was inspected ("cli", "json", or "" when not installed).
+	// Via describes how the harness was inspected ("cli", "cursor-json", or "" when not installed).
 	Via string
 	// SkillInstalled reports whether a managed SKILL.md exists in this harness's user skills directory.
 	SkillInstalled bool
 	// Detail is a concise human-readable status summary.
 	Detail string
+	// Broken reports a registration that the harness cannot start (such as an ENOENT command).
+	Broken bool
+	// Findings lists the warning and error findings reported by the read-only harness scan.
+	Findings []harnesscan.Finding
 	// Err holds any error encountered while inspecting the harness.
 	Err error
 }
@@ -244,7 +260,7 @@ type HarnessStatus struct {
 // ValidHarnesses returns a fresh slice of supported --harness values in canonical order, including compatibility
 // aliases (such as "cursor" alongside "grok") so unified multi-product installs work with either name.
 func ValidHarnesses() []string {
-	names := make([]string, 0, len(setupTools)+1)
+	names := make([]string, 0, len(setupTools)+2)
 	for _, tool := range setupTools {
 		names = append(names, tool.name)
 		names = append(names, tool.aliases...)
@@ -252,66 +268,63 @@ func ValidHarnesses() []string {
 	return names
 }
 
-// CheckHarnesses inspects every supported harness without modifying any configuration or files. It returns one
-// HarnessStatus per harness in ValidHarnesses order.
-func CheckHarnesses(ctx context.Context, env Env) []HarnessStatus {
-	isolated, mkErr := createSetupFolder(env)
-	if mkErr == nil {
-		defer func() { _ = os.Remove(isolated) }()
-	}
-	run := setupRun{env: env, isolated: isolated}
-
-	statuses := make([]HarnessStatus, 0, len(setupTools))
-	for _, tool := range setupTools {
-		statuses = append(statuses, run.checkHarness(ctx, tool, mkErr))
-	}
+// CheckHarnesses inspects every supported harness without modifying any configuration or files and without
+// spawning any subprocess or daemon. It returns one HarnessStatus per harness in canonical order.
+func CheckHarnesses(_ context.Context, env Env) []HarnessStatus {
+	_, statuses := InspectHarnesses(env)
 	return statuses
 }
 
-// checkHarness reads one harness's registration without changing anything.
-func (r setupRun) checkHarness(ctx context.Context, tool setupTool, isolatedErr error) HarnessStatus {
+// InspectHarnesses reads the configuration of every supported harness without running any subprocess or writing
+// any files, returning the full scan together with one status per harness.
+func InspectHarnesses(env Env) (harnesscan.Result, []HarnessStatus) {
+	run := setupRun{env: env, scan: Scan(env)}
+	statuses := make([]HarnessStatus, 0, len(setupTools))
+	for _, tool := range setupTools {
+		statuses = append(statuses, run.checkHarness(tool))
+	}
+	return run.scan, statuses
+}
+
+// checkHarness builds the diagnostic status for one harness from the read-only scan.
+func (r setupRun) checkHarness(tool setupTool) HarnessStatus {
 	st := HarnessStatus{
 		Name:           tool.name,
 		Label:          tool.label,
 		SkillInstalled: r.userSkillInstalled(tool),
 	}
-	if tool.fileConfig {
-		return r.checkCursorHarness(st)
-	}
 
-	bin, err := r.env.lookPath(tool.bin)
-	if err != nil {
+	h := r.scan.Harness(tool.name)
+	if h == nil || !h.Installed {
 		if tool.cursorFallback {
-			return r.checkCursorHarness(st)
+			return r.checkCursorHarness(st, r.scan.Harness("cursor"))
 		}
 		st.Detail = "not installed"
 		return st
 	}
+
 	st.Installed = true
 	st.Via = "cli"
-	if isolatedErr != nil {
-		st.Err = fmt.Errorf("create isolated folder: %w", isolatedErr)
-		st.Detail = "could not inspect: " + st.Err.Error()
+	st.Findings = reportedFindings(h)
+	st.Broken = h.Worst() == harnesscan.SeverityError
+	if problem := h.UserFileProblem(); problem != nil {
+		st.Err = errors.New(problem.Message)
+		st.Detail = "could not read " + tool.bin + "'s configuration: " + problem.Message
 		return st
 	}
-	res, err := r.env.runCommand(ctx, r.isolated, bin, tool.checkArgs)
-	if err != nil {
-		st.Err = err
-		st.Detail = "could not read state: " + err.Error()
-		return st
+	user := h.User()
+	if user != nil && !user.Disabled && brokenEntryReason(user, r.env.goos()) == "" {
+		st.Connected = true
 	}
-	found, err := tool.present(res)
-	if err != nil {
-		st.Err = err
-		st.Detail = fmt.Sprintf("could not read %s's %s: %v", tool.bin, tool.listName, err)
-		return st
-	}
-	st.Connected = found.registered
-	st.OtherScope = found.otherScope
+	st.OtherScope = strings.Join(plannedScopes(h), " and ")
 	switch {
-	case st.Connected && st.OtherScope != "":
+	case user != nil && user.Disabled:
+		st.Detail = "registered in " + user.Source + " but switched off"
+	case user != nil && st.Broken:
+		st.Detail = "registered in " + user.Source + ", but its command cannot start"
+	case user != nil && st.OtherScope != "":
 		st.Detail = fmt.Sprintf("connected (also in %s scope)", st.OtherScope)
-	case st.Connected:
+	case user != nil:
 		st.Detail = "connected"
 	case st.OtherScope != "":
 		st.Detail = fmt.Sprintf("not connected in managed scope (found in %s scope)", st.OtherScope)
@@ -321,14 +334,34 @@ func (r setupRun) checkHarness(ctx context.Context, tool setupTool, isolatedErr 
 	return st
 }
 
+func reportedFindings(h *harnesscan.Harness) []harnesscan.Finding {
+	var out []harnesscan.Finding
+	for _, f := range h.Findings {
+		if f.Severity != harnesscan.SeverityInfo {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 // checkCursorHarness reads Cursor's mcp.json without changing it.
-func (r setupRun) checkCursorHarness(st HarnessStatus) HarnessStatus {
-	if !cursorInstalled(r.env.Home) {
+func (r setupRun) checkCursorHarness(st HarnessStatus, h *harnesscan.Harness) HarnessStatus {
+	if r.env.Home == "" {
+		st.Detail = "not installed"
+		return st
+	}
+	dir := filepath.Join(r.env.Home, ".cursor")
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		st.Detail = "not installed"
 		return st
 	}
 	st.Installed = true
-	st.Via = "json"
+	st.Via = "cursor-json"
+	if h != nil {
+		st.Findings = reportedFindings(h)
+		st.Broken = h.Worst() == harnesscan.SeverityError
+	}
 	path := cursorMCPPath(r.env.Home)
 	file, err := loadJSONDoc(path)
 	if err != nil {
@@ -342,10 +375,15 @@ func (r setupRun) checkCursorHarness(st HarnessStatus) HarnessStatus {
 		st.Detail = err.Error()
 		return st
 	}
-	st.Connected = registered
-	if registered {
+	if registered && !st.Broken {
+		st.Connected = true
+	}
+	switch {
+	case registered && st.Broken:
+		st.Detail = "registered in " + path + ", but its command cannot start"
+	case registered:
 		st.Detail = "connected via " + path
-	} else {
+	default:
 		st.Detail = "not connected (" + path + ")"
 	}
 	return st
@@ -377,6 +415,7 @@ type setupPlan struct {
 	detail string
 	steps  []setupStep
 	next   string
+	notes  []string
 }
 
 // setupStep is one command or file mutation in a setupPlan.
@@ -385,16 +424,42 @@ type setupStep struct {
 	run  func(ctx context.Context) error
 }
 
+// isolatedFolder creates the empty temporary working directory lazily on the first harness CLI command
+// so planning, doctor, dry runs, and no-op undos never touch the filesystem.
+type isolatedFolder struct {
+	env Env
+	dir string
+}
+
+func (f *isolatedFolder) path() (string, error) {
+	if f.dir != "" {
+		return f.dir, nil
+	}
+	d, err := createSetupFolder(f.env)
+	if err != nil {
+		return "", fmt.Errorf("cannot create an empty folder for the tool commands: %w", err)
+	}
+	f.dir = d
+	return d, nil
+}
+
+func (f *isolatedFolder) cleanup(stderr io.Writer) {
+	if f.dir != "" {
+		removeSetupFolder(stderr, f.dir)
+		f.dir = ""
+	}
+}
+
 // setupRun carries resolved settings for one setup invocation into planning and execution.
 type setupRun struct {
-	env        Env
-	command    string
-	dry        bool
-	undo       bool
-	piExposure string
-	// isolated is the empty directory every harness command runs in so caller folder config does not affect
-	// global or user checks. Empty on dry runs.
-	isolated string
+	env          Env
+	command      string
+	skillCommand string
+	scan         harnesscan.Result
+	dry          bool
+	undo         bool
+	piExposure   string
+	isolated     *isolatedFolder
 }
 
 func (r setupRun) toolAddArgs(tool setupTool) []string {
@@ -426,35 +491,43 @@ func Run(ctx context.Context, opts Options, env Env, stdout, stderr io.Writer) i
 		_, _ = fmt.Fprintf(stderr, "%s: setup refuses to run as root because it would configure root's agents; run it as your user, or pass --allow-root\n", brand.BinaryName)
 		return ExitUsage
 	}
-	command, err := setupCommand(env)
+	command, skillCommand, err := setupCommands(env)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
 		return ExitFailure
 	}
 
-	run := setupRun{env: env, command: command, dry: opts.DryRun, undo: opts.Undo, piExposure: strings.ToLower(strings.TrimSpace(opts.PiExposure))}
-	if !opts.DryRun {
-		isolated, mkErr := createSetupFolder(env)
-		if mkErr != nil {
-			_, _ = fmt.Fprintf(stderr, "%s: setup: cannot create an empty folder for the tool commands: %v\n", brand.BinaryName, mkErr)
-			return ExitFailure
-		}
-		defer removeSetupFolder(stderr, isolated)
-		run.isolated = isolated
+	iso := &isolatedFolder{env: env}
+	defer iso.cleanup(stderr)
+
+	run := setupRun{
+		env:          env,
+		command:      command,
+		skillCommand: skillCommand,
+		scan:         Scan(env),
+		dry:          opts.DryRun,
+		undo:         opts.Undo,
+		piExposure:   strings.ToLower(strings.TrimSpace(opts.PiExposure)),
+		isolated:     iso,
 	}
 
 	plans := make([]setupPlan, 0, len(tools)+len(skillDirSpecs)+len(jsonHookHarnesses)+len(manualHookHarnesses))
+	skippedTools := make(map[string]bool, len(tools))
 	for _, tool := range tools {
-		plans = append(plans, run.planTool(ctx, tool))
+		tp := run.planTool(tool)
+		if tp.state == setupSkipped {
+			skippedTools[tool.name] = true
+		}
+		plans = append(plans, tp)
 	}
 	plans = append(plans, run.planSkills(tools, skillScopeOf(opts.Skill))...)
 	switch {
 	case opts.Undo:
-		plans = append(plans, run.planHooks(tools, false)...)
+		plans = append(plans, run.planHooks(tools, skippedTools, false)...)
 	case opts.Hooks == hooksOn:
-		plans = append(plans, run.planHooks(tools, true)...)
+		plans = append(plans, run.planHooks(tools, skippedTools, true)...)
 	}
-	writeSetupPlan(stdout, command, plans)
+	writeSetupPlan(stdout, command, env.goos(), plans)
 
 	failures := countSetupState(plans, setupFailed)
 	ucPlan := planUpdateCheck(env, updateCheckRequest{
@@ -468,13 +541,13 @@ func Run(ctx context.Context, opts Options, env Env, stdout, stderr io.Writer) i
 	}
 
 	if opts.DryRun {
-		_, _ = fmt.Fprintln(stdout, "dry run: no tool command was run and no file was changed. The already-added checks and the opencode version check run only on a real run.")
+		_, _ = fmt.Fprintln(stdout, "dry run: no tool command was run and no file was changed.")
 		return setupExit(failures)
 	}
 	if opts.Undo {
 		return runUndo(ctx, opts, env, command, plans, ucPlan, failures, stdout, stderr)
 	}
-	return runInstall(ctx, opts, run, tools, plans, ucPlan, failures, stdout, stderr)
+	return runInstall(ctx, opts, run, tools, skippedTools, plans, ucPlan, failures, stdout, stderr)
 }
 
 // runUndo confirms and applies the removal plans, then removes the update-check setting when requested.
@@ -488,7 +561,7 @@ func runUndo(ctx context.Context, opts Options, env Env, command string, plans [
 	if !opts.Yes {
 		tty, err := env.openTerminal()
 		if err != nil {
-			_, _ = fmt.Fprintf(stdout, "No terminal to answer on, so nothing was changed. %s\n", setupNoTerminalHint(command, true, opts.Harness, opts.Skill, runtime.GOOS))
+			_, _ = fmt.Fprintf(stdout, "No terminal to answer on, so nothing was changed. %s\n", setupNoTerminalHint(command, true, opts.Harness, opts.Skill, env.goos()))
 			return setupExit(failures)
 		}
 		defer func() { _ = tty.Close() }()
@@ -510,7 +583,7 @@ func runUndo(ctx context.Context, opts Options, env Env, command string, plans [
 
 // runInstall confirms and applies the add and update plans. Without --yes it asks once about the MCP server and,
 // when --hooks was not given, once about the silent hooks. It then asks about the update check when it is unset.
-func runInstall(ctx context.Context, opts Options, run setupRun, tools []setupTool, plans []setupPlan, ucPlan updateCheckPlan, failures int, stdout, stderr io.Writer) int {
+func runInstall(ctx context.Context, opts Options, run setupRun, tools []setupTool, skippedTools map[string]bool, plans []setupPlan, ucPlan updateCheckPlan, failures int, stdout, stderr io.Writer) int {
 	if countSetupState(plans, setupChange) == 0 {
 		return runNoChangeInstall(run.env, ucPlan, plans, failures, stdout, stderr)
 	}
@@ -522,7 +595,7 @@ func runInstall(ctx context.Context, opts Options, run setupRun, tools []setupTo
 			if ucPlan.action == updateCheckAsk {
 				_, _ = fmt.Fprintln(stdout, updateCheckNoTerminalLine)
 			}
-			hint := setupNoTerminalHint(run.command, false, opts.Harness, opts.Skill, runtime.GOOS)
+			hint := setupNoTerminalHint(run.command, false, opts.Harness, opts.Skill, run.env.goos())
 			if ucPlan.written {
 				_, _ = fmt.Fprintf(stdout, "No terminal to answer on, so no tools were changed. %s\n", hint)
 			} else {
@@ -541,7 +614,7 @@ func runInstall(ctx context.Context, opts Options, run setupRun, tools []setupTo
 			return setupExit(failures)
 		}
 		if opts.Hooks == "" && hooksApplicable(tools) && askSetupReaderDefaultNo(stderr, reader, setupHooksQuestion) {
-			hookPlans := run.planHooks(tools, true)
+			hookPlans := run.planHooks(tools, skippedTools, true)
 			writePlanLines(stdout, hookPlans)
 			plans = append(plans, hookPlans...)
 			failures += countSetupState(hookPlans, setupFailed)
@@ -662,17 +735,36 @@ func selectSetupTools(list string) ([]setupTool, error) {
 	return selected, nil
 }
 
-// setupCommand returns the command registered in agent harnesses for this binary. It prefers the bare binary
-// name when PATH resolves it to this exact executable, so the registration survives updates. Otherwise it
-// returns the absolute started path, which keeps symlinks such as Homebrew's.
-func setupCommand(env Env) (string, error) {
+// setupCommands returns the command registered in agent harnesses and the command named in SKILL.md.
+// Off macOS the registered command is the bare name when PATH resolves it to this executable; on
+// macOS it is the stable absolute path (preserving symlinks like /opt/homebrew/bin/webtile-track)
+// because desktop-launched tools inherit PATH=/usr/bin:/bin and cannot resolve bare names.
+func setupCommands(env Env) (registered, skill string, err error) {
 	exe, err := env.executable()
 	if err != nil {
-		return "", fmt.Errorf("cannot locate this binary: %w", err)
+		return "", "", fmt.Errorf("cannot locate this binary: %w", err)
 	}
-	if found, err := env.lookPath(setupBareCommand); err == nil && sameFile(found, exe) {
-		return setupBareCommand, nil
+	bareOnPath := false
+	if found, lerr := env.lookPath(setupBareCommand); lerr == nil && sameFile(found, exe) {
+		bareOnPath = true
 	}
+	registered, err = absoluteSetupCommand(env, exe)
+	if err != nil {
+		return "", "", err
+	}
+	if bareOnPath {
+		skill = setupBareCommand
+		if env.goos() != "darwin" {
+			registered = setupBareCommand
+		}
+	} else {
+		skill = registered
+	}
+	return registered, skill, nil
+}
+
+// absoluteSetupCommand returns the absolute path to register for exe while keeping symlinks intact.
+func absoluteSetupCommand(env Env, exe string) (string, error) {
 	started := env.Argv0
 	if started != "" && !strings.ContainsAny(started, `/\`) {
 		resolved, err := env.lookPath(started)
@@ -685,6 +777,13 @@ func setupCommand(env Env) (string, error) {
 	if started != "" {
 		if abs, err := filepath.Abs(started); err == nil && sameFile(abs, exe) {
 			return abs, nil
+		}
+	}
+	if env.goos() == "darwin" {
+		for _, dir := range darwinToolDirs(env.Home) {
+			if link := filepath.Join(dir, setupBareCommand); sameFile(link, exe) {
+				return link, nil
+			}
 		}
 	}
 	return filepath.Abs(exe)
@@ -703,47 +802,31 @@ func sameFile(a, b string) bool {
 	return os.SameFile(infoA, infoB)
 }
 
-// planTool determines the planned action for one CLI-based harness. Dry runs invoke no harness CLI.
-func (r setupRun) planTool(ctx context.Context, tool setupTool) setupPlan {
-	if tool.fileConfig {
-		return r.planCursor(tool)
-	}
-	bin, err := r.env.lookPath(tool.bin)
-	if err != nil {
+// planTool determines the planned action for one harness using the read-only harness scan.
+// Planning runs no subprocesses and writes no files.
+func (r setupRun) planTool(tool setupTool) setupPlan {
+	h := r.scan.Harness(tool.name)
+	if h == nil || !h.Installed {
 		if tool.cursorFallback {
 			return r.planCursor(tool)
 		}
 		return setupPlan{label: tool.label, state: setupSkipped, detail: tool.bin + " is not on PATH"}
 	}
+	bin := toolBinary(h)
 	if r.dry {
-		return r.planDry(tool, bin)
+		return r.planDry(tool, h, bin)
 	}
 
-	p := setupPlan{label: tool.label, next: tool.next}
-	if tool.gate != nil && !r.undo {
-		reason, err := tool.gate(ctx, r.env, r.isolated, bin)
-		if err != nil {
-			return failedPlan(p, "could not check the version: "+err.Error())
-		}
-		if reason != "" {
-			p.state = setupSkipped
-			p.detail = reason + ", or add it by hand with: " + quoteCommand(append([]string{tool.bin}, r.toolAddArgs(tool)...))
-			return p
-		}
+	p := setupPlan{label: tool.label, next: tool.next, notes: planNotes(h)}
+	if problem := h.UserFileProblem(); problem != nil {
+		return failedPlan(p, fmt.Sprintf("could not read %s's configuration: %s", tool.bin, problem.Message))
 	}
-
-	res, err := r.env.runCommand(ctx, r.isolated, bin, tool.checkArgs)
-	if err != nil {
-		return failedPlan(p, "could not read the current state: "+err.Error())
-	}
-	found, err := tool.present(res)
-	if err != nil {
-		return failedPlan(p, fmt.Sprintf("could not read %s's %s: %v", tool.bin, tool.listName, err))
-	}
+	user := h.User()
+	note := scopeNote(plannedScopes(h))
 	if r.undo {
-		if !found.registered {
+		if user == nil {
 			p.state = setupUnchanged
-			p.detail = withNote("not added, nothing to remove", scopeNote(found.otherScope))
+			p.detail = withNote("not added, nothing to remove", note)
 			return p
 		}
 		if tool.removeArgs == nil {
@@ -752,19 +835,119 @@ func (r setupRun) planTool(ctx context.Context, tool setupTool) setupPlan {
 			return p
 		}
 		p.state, p.verb = setupChange, "remove"
-		p.detail = scopeNote(found.otherScope)
+		p.detail = note
 		p.steps = []setupStep{r.commandStep(tool, bin, "remove", tool.removeArgs)}
 		return p
 	}
-	if found.registered {
-		p.state = setupUnchanged
-		p.detail = withNote("already added, not touched", scopeNote(found.otherScope))
+	if user != nil {
+		return r.planRegistered(tool, h, bin, user, p, note)
+	}
+
+	p.state, p.verb = setupChange, "add"
+	p.detail = note
+	p.steps = r.addSteps(tool, h, bin)
+	if tool.gate != nil {
+		p.steps = append([]setupStep{r.gateStep(tool, bin)}, p.steps...)
+	}
+	return p
+}
+
+// setupSkipError is returned by an apply-time gate step when a harness is skipped without failure.
+type setupSkipError struct{ reason string }
+
+func (e *setupSkipError) Error() string { return e.reason }
+
+// gateStep checks version prerequisites right before applying an add (never during planning).
+func (r setupRun) gateStep(tool setupTool, bin string) setupStep {
+	return setupStep{
+		show: quoteCommand([]string{tool.bin, "--version"}) + " (checked before the add)",
+		run: func(ctx context.Context) error {
+			dir, err := r.isolated.path()
+			if err != nil {
+				return err
+			}
+			reason, err := tool.gate(ctx, r.env, dir, bin)
+			if err != nil {
+				return fmt.Errorf("could not check the version: %w", err)
+			}
+			if reason != "" {
+				return &setupSkipError{reason: reason + ", or add it by hand with: " + quoteCommand(append([]string{tool.bin}, r.toolAddArgs(tool)...))}
+			}
+			return nil
+		},
+	}
+}
+
+// planRegistered plans a harness that already has a user-scope entry. Broken entries are replaced,
+// explicit Pi exposure changes update the entry, and Codex entries missing env_vars are updated;
+// switched-off entries are never re-enabled.
+func (r setupRun) planRegistered(tool setupTool, h *harnesscan.Harness, bin string, user *harnesscan.Server, p setupPlan, note string) setupPlan {
+	if reason := brokenEntryReason(user, r.env.goos()); reason != "" && tool.repair {
+		p.state, p.verb = setupChange, "update"
+		p.detail = withNote("the registered entry is replaced: "+reason, note)
+		p.steps = r.repairSteps(tool, h, bin)
 		return p
 	}
-	p.state, p.verb = setupChange, "add"
-	p.detail = scopeNote(found.otherScope)
-	p.steps = []setupStep{r.commandStep(tool, bin, "add", r.toolAddArgs(tool))}
+	if tool.name == "pi" && r.piExposure != "" && !user.Disabled && !strings.EqualFold(user.Exposure, r.piExposure) {
+		p.state, p.verb = setupChange, "update"
+		detail := "setting Pi exposure to " + r.piExposure
+		if user.Exposure != "" {
+			detail = fmt.Sprintf("changing Pi exposure from %s to %s", user.Exposure, r.piExposure)
+		}
+		p.detail = withNote(detail, note)
+		p.steps = r.repairSteps(tool, h, bin)
+		return p
+	}
+	if missing := missingForwardedEnv(user); tool.forwardEnv && len(missing) > 0 && !user.Disabled {
+		p.state, p.verb = setupChange, "update"
+		p.detail = withNote("the entry does not pass "+strings.Join(missing, ", ")+" to the server, so the server and the command line can use different runtime and data folders", note)
+		p.steps = []setupStep{r.forwardEnvStep(h)}
+		return p
+	}
+	p.state = setupUnchanged
+	p.detail = withNote("already added, not touched", note)
 	return p
+}
+
+func (r setupRun) addSteps(tool setupTool, h *harnesscan.Harness, bin string) []setupStep {
+	steps := []setupStep{r.commandStep(tool, bin, "add", r.toolAddArgs(tool))}
+	if tool.forwardEnv {
+		steps = append(steps, r.forwardEnvStep(h))
+	}
+	return steps
+}
+
+func (r setupRun) repairSteps(tool setupTool, h *harnesscan.Harness, bin string) []setupStep {
+	steps := r.addSteps(tool, h, bin)
+	if !tool.removeFirst || tool.removeArgs == nil {
+		return steps
+	}
+	remove := r.commandStep(tool, bin, "remove", tool.removeArgs)
+	return append([]setupStep{{
+		show: remove.show,
+		run: func(ctx context.Context) error {
+			if err := remove.run(ctx); err != nil && !errors.Is(err, errNotAdded) {
+				return err
+			}
+			return nil
+		},
+	}}, steps...)
+}
+
+func (r setupRun) forwardEnvStep(h *harnesscan.Harness) setupStep {
+	path := ""
+	if len(h.UserFiles) > 0 {
+		path = h.UserFiles[0]
+	}
+	return setupStep{
+		show: fmt.Sprintf("set env_vars = [%s] on [mcp_servers.%s] in %s", strings.Join(codexForwardedEnv, ", "), setupServerName, path),
+		run: func(context.Context) error {
+			if path == "" {
+				return errors.New("the Codex configuration file is unknown")
+			}
+			return editCodexEnvVars(path, codexForwardedEnv, r.env.scanEnv())
+		},
+	}
 }
 
 // withNote appends note to detail separated by "; ", or returns detail unchanged when note is "".
@@ -776,8 +959,8 @@ func withNote(detail, note string) string {
 }
 
 // planDry returns the dry-run plan for an installed CLI harness without running any harness command.
-func (r setupRun) planDry(tool setupTool, bin string) setupPlan {
-	p := setupPlan{label: tool.label, state: setupChange, next: tool.next, verb: "add"}
+func (r setupRun) planDry(tool setupTool, h *harnesscan.Harness, bin string) setupPlan {
+	p := setupPlan{label: tool.label, state: setupChange, next: tool.next, verb: "add", notes: planNotes(h)}
 	args := r.toolAddArgs(tool)
 	if r.undo {
 		if tool.removeArgs == nil {
@@ -790,16 +973,26 @@ func (r setupRun) planDry(tool setupTool, bin string) setupPlan {
 	}
 	p.detail = "whether " + setupServerName + " is already registered is checked on a real run"
 	p.steps = []setupStep{r.commandStep(tool, bin, p.verb, args)}
+	if tool.forwardEnv && !r.undo {
+		p.steps = append(p.steps, r.forwardEnvStep(h))
+	}
 	return p
 }
 
-// commandStep returns the setupStep that runs args with bin in the isolated directory. Output matching the
-// harness's already-added or not-added text counts as an idempotent outcome rather than a failure.
+// commandStep returns the setupStep that runs args with bin in the lazily created isolated directory. Output
+// matching the harness's already-added or not-added text counts as an idempotent outcome rather than a failure.
 func (r setupRun) commandStep(tool setupTool, bin, verb string, args []string) setupStep {
+	if verb == "add" && tool.verifiedAdd {
+		return r.verifiedAddStep(tool, bin, args)
+	}
 	return setupStep{
 		show: quoteCommand(append([]string{tool.bin}, args...)),
 		run: func(ctx context.Context) error {
-			res, err := r.env.runCommand(ctx, r.isolated, bin, args)
+			dir, err := r.isolated.path()
+			if err != nil {
+				return err
+			}
+			res, err := r.env.runCommand(ctx, dir, bin, args)
 			if err != nil {
 				return err
 			}
@@ -814,6 +1007,39 @@ func (r setupRun) commandStep(tool setupTool, bin, verb string, args []string) s
 				return res.describe(fmt.Sprintf("%s exited with status %d", tool.bin, res.ExitCode))
 			}
 			return nil
+		},
+	}
+}
+
+// verifiedAddStep snapshots opencode global configs before add, verifies every installed copy can read the
+// updated config, and restores the previous files on any error.
+func (r setupRun) verifiedAddStep(tool setupTool, bin string, args []string) setupStep {
+	return setupStep{
+		show: quoteCommand(append([]string{tool.bin}, args...)),
+		run: func(ctx context.Context) error {
+			dir, err := r.isolated.path()
+			if err != nil {
+				return err
+			}
+			files := opencodeConfigFiles(r.env)
+			snaps, err := snapshotFiles(files)
+			if err != nil {
+				return fmt.Errorf("back up the %s config before adding: %w", tool.bin, err)
+			}
+			res, err := r.env.runCommand(ctx, dir, bin, args)
+			if err == nil && res.ExitCode != 0 {
+				err = res.describe(fmt.Sprintf("%s exited with status %d", tool.bin, res.ExitCode))
+			}
+			if err == nil {
+				err = verifyOpencodeReaders(ctx, r.env, dir, opencodeBinaries(r.env, bin))
+			}
+			if err == nil {
+				return nil
+			}
+			if rerr := restoreFiles(snaps); rerr != nil {
+				return errors.Join(err, fmt.Errorf("restoring the %s config also failed: %w", tool.bin, rerr))
+			}
+			return fmt.Errorf("%w (setup restored the previous %s config)", err, tool.bin)
 		},
 	}
 }
@@ -852,12 +1078,17 @@ func removeSetupFolder(stderr io.Writer, dir string) {
 // applySetupPlans runs the planned steps of each plan in setupChange state and returns how many failed.
 func applySetupPlans(ctx context.Context, plans []setupPlan, undo bool, stdout, stderr io.Writer) int {
 	failures := 0
-	for _, p := range plans {
+	for i := range plans {
+		p := plans[i]
 		if p.state != setupChange {
 			continue
 		}
 		err := runSetupSteps(ctx, p.steps)
+		skip, skipped := errors.AsType[*setupSkipError](err)
 		switch {
+		case skipped:
+			plans[i].state, plans[i].detail = setupSkipped, skip.reason
+			_, _ = fmt.Fprintf(stdout, "%s: skipped, %s\n", p.label, skip.reason)
 		case errors.Is(err, errAlreadyAdded):
 			_, _ = fmt.Fprintf(stdout, "%s: already added, not touched\n", p.label)
 		case errors.Is(err, errNotAdded):
@@ -866,7 +1097,7 @@ func applySetupPlans(ctx context.Context, plans []setupPlan, undo bool, stdout, 
 			failures++
 			_, _ = fmt.Fprintf(stdout, "%s: failed\n", p.label)
 			_, _ = fmt.Fprintf(stderr, "%s: setup: %s: %v\n", brand.BinaryName, p.label, err)
-		case undo:
+		case undo || p.verb == "remove":
 			_, _ = fmt.Fprintf(stdout, "%s: removed\n", p.label)
 		case p.verb == "update":
 			_, _ = fmt.Fprintf(stdout, "%s: updated\n", p.label)
@@ -893,7 +1124,7 @@ func finishSetup(stdout io.Writer, plans []setupPlan, undo bool, failures int) i
 		return setupExit(failures)
 	}
 	for _, p := range plans {
-		connected := p.state == setupUnchanged || (p.state == setupChange && p.verb == "add")
+		connected := p.state == setupUnchanged || (p.state == setupChange && (p.verb == "add" || p.verb == "update"))
 		if connected && p.next != "" {
 			_, _ = fmt.Fprintf(stdout, "Next: %s, then ask it to check the webtile-track MCP tools.\n", p.next)
 		}
@@ -921,12 +1152,12 @@ func countSetupState(plans []setupPlan, state setupState) int {
 }
 
 // writeSetupPlan writes the registered command and the planned actions to w.
-func writeSetupPlan(w io.Writer, command string, plans []setupPlan) {
-	_, _ = fmt.Fprintf(w, "command: %s\n", describeSetupCommand(command))
+func writeSetupPlan(w io.Writer, command, goos string, plans []setupPlan) {
+	_, _ = fmt.Fprintf(w, "command: %s\n", describeSetupCommand(command, goos))
 	writePlanLines(w, plans)
 }
 
-// writePlanLines writes one line per plan (and its steps) to w.
+// writePlanLines writes one line per plan (and its steps and notes) to w.
 func writePlanLines(w io.Writer, plans []setupPlan) {
 	for _, p := range plans {
 		switch p.state {
@@ -952,15 +1183,22 @@ func writePlanLines(w io.Writer, plans []setupPlan) {
 		default:
 			_, _ = fmt.Fprintf(w, "%s: unexpected state %d\n", p.label, p.state)
 		}
+		for _, note := range p.notes {
+			_, _ = fmt.Fprintf(w, "    note: %s\n", note)
+		}
 	}
 }
 
 // describeSetupCommand explains why setup registers command.
-func describeSetupCommand(command string) string {
-	if command == setupBareCommand {
+func describeSetupCommand(command, goos string) string {
+	switch {
+	case command == setupBareCommand:
 		return brand.BinaryName + " (PATH resolves it to this binary, so the name survives updates)"
+	case goos == "darwin":
+		return command + " (absolute path: a tool started from the macOS desktop has no shell PATH, so a bare name would fail)"
+	default:
+		return command + " (this binary; " + brand.BinaryName + " is not on PATH as this binary)"
 	}
-	return command + " (this binary; " + brand.BinaryName + " is not on PATH as this binary)"
 }
 
 // quoteCommand formats argv for display, quoting arguments that contain spaces or tabs.

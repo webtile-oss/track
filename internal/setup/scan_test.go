@@ -1,0 +1,436 @@
+package setup
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/webtile-oss/track/internal/agentskill"
+	"github.com/webtile-oss/track/internal/harnesscan"
+	"github.com/webtile-oss/track/internal/selfupdate"
+)
+
+func TestZeroSubprocessAndZeroWritesOnInspectDryRunAndNoopUndo(t *testing.T) {
+	t.Parallel()
+	ts := newTestSetup(t, "claude", "codex", "pi", "opencode")
+	// Remove pre-created cache dir so we verify nothing creates cache/webtile/track.
+	if err := os.RemoveAll(ts.cache); err != nil {
+		t.Fatal(err)
+	}
+
+	_, statuses := InspectHarnesses(ts.env)
+	if len(statuses) != len(setupTools) {
+		t.Fatalf("len(statuses) = %d, want %d", len(statuses), len(setupTools))
+	}
+	if len(ts.fake.cmds) != 0 {
+		t.Fatalf("InspectHarnesses ran commands: %+v", ts.fake.cmds)
+	}
+	if _, err := os.Stat(ts.cache); !os.IsNotExist(err) {
+		t.Fatalf("InspectHarnesses created cache dir %s", ts.cache)
+	}
+
+	// Dry-run runs no commands (not even opencode --version) and creates nothing.
+	code, _, stderr := ts.runSetup(t, Options{DryRun: true})
+	if code != ExitOK {
+		t.Fatalf("dry-run exit = %d (stderr=%q)", code, stderr)
+	}
+	if len(ts.fake.cmds) != 0 {
+		t.Fatalf("dry-run ran commands: %+v", ts.fake.cmds)
+	}
+	if _, err := os.Stat(ts.cache); !os.IsNotExist(err) {
+		t.Fatalf("dry-run created cache dir %s", ts.cache)
+	}
+
+	// No-op --undo against clean HOME runs 0 commands and creates 0 files or cache dirs.
+	code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Undo: true})
+	if code != ExitOK {
+		t.Fatalf("noop undo exit = %d (stderr=%q)", code, stderr)
+	}
+	if !strings.Contains(stdout, "nothing to change") {
+		t.Fatalf("noop undo stdout missing nothing to change:\n%s", stdout)
+	}
+	if len(ts.fake.cmds) != 0 {
+		t.Fatalf("noop undo ran commands: %+v", ts.fake.cmds)
+	}
+	if _, err := os.Stat(ts.cache); !os.IsNotExist(err) {
+		t.Fatalf("noop undo created cache dir %s", ts.cache)
+	}
+}
+
+func TestBrokenEntriesReplacedAndDisabledEntriesPreserved(t *testing.T) {
+	t.Parallel()
+	t.Run("ENOENT command is marked broken and replaced via remove+add for claude", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t, "claude")
+		ts.fake.seed("claude", setupServerName, "/nonexistent/webtile-track")
+
+		_, statuses := InspectHarnesses(ts.env)
+		var claudeSt HarnessStatus
+		for _, st := range statuses {
+			if st.Name == "claude" {
+				claudeSt = st
+			}
+		}
+		if !claudeSt.Broken || claudeSt.Connected {
+			t.Fatalf("claude status = %+v, want Broken=true Connected=false", claudeSt)
+		}
+
+		code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "claude", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("repair exit = %d (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "updated") || !strings.Contains(stdout, "does not exist") {
+			t.Fatalf("expected repair update in stdout:\n%s", stdout)
+		}
+		if len(ts.fake.cmds) != 2 || ts.fake.cmds[0].args[1] != "remove" || ts.fake.cmds[1].args[1] != "add" {
+			t.Fatalf("expected remove then add, got %+v", ts.fake.cmds)
+		}
+	})
+
+	t.Run("disabled entry is reported and never re-enabled by setup", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t, "pi")
+		writeTestFile(t, ts.fake.configFile("pi"), `{"mcpServers":{"webtile-track":{"command":"webtile-track","args":["mcp"],"disabled":true}}}`)
+
+		_, statuses := InspectHarnesses(ts.env)
+		var piSt HarnessStatus
+		for _, st := range statuses {
+			if st.Name == "pi" {
+				piSt = st
+			}
+		}
+		if piSt.Connected || piSt.Broken || !strings.Contains(piSt.Detail, "switched off") {
+			t.Fatalf("pi disabled status = %+v", piSt)
+		}
+
+		code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "pi", PiExposure: "direct", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("exit = %d (stderr=%q)", code, stderr)
+		}
+		if len(ts.fake.cmds) != 0 {
+			t.Fatalf("disabled entry must not be re-enabled, got cmds: %+v", ts.fake.cmds)
+		}
+		if !strings.Contains(stdout, "switched off") {
+			t.Fatalf("stdout missing switched-off note:\n%s", stdout)
+		}
+	})
+}
+
+func TestPiExposureRerunUpdatesAndPiAdapterShadowingReported(t *testing.T) {
+	t.Parallel()
+	ts := newTestSetup(t, "pi")
+	code, _, stderr := ts.runSetup(t, Options{Yes: true, Harness: "pi", Skill: SkillScopeOff})
+	if code != ExitOK {
+		t.Fatalf("initial pi add exit = %d (stderr=%q)", code, stderr)
+	}
+
+	// Re-run with explicit --pi-exposure direct must plan update and rewrite exposure.
+	ts.fake.cmds = nil
+	code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "pi", PiExposure: "direct", Skill: SkillScopeOff})
+	if code != ExitOK {
+		t.Fatalf("exposure update exit = %d (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+	}
+	if !strings.Contains(stdout, "Pi (pi): updated") {
+		t.Fatalf("expected Pi updated line:\n%s", stdout)
+	}
+	if len(ts.fake.cmds) != 1 || !slices.Contains(ts.fake.cmds[0].args, "--exposure") || !slices.Contains(ts.fake.cmds[0].args, "direct") {
+		t.Fatalf("expected pi mcp add --exposure direct, got %+v", ts.fake.cmds)
+	}
+
+	// Third run with same --pi-exposure direct is idempotent (0 commands).
+	ts.fake.cmds = nil
+	code, stdout, stderr = ts.runSetup(t, Options{Yes: true, Harness: "pi", PiExposure: "direct", Skill: SkillScopeOff})
+	if code != ExitOK {
+		t.Fatalf("idempotent rerun exit = %d (stderr=%q)", code, stderr)
+	}
+	if len(ts.fake.cmds) != 0 || !strings.Contains(stdout, "already added, not touched") {
+		t.Fatalf("expected idempotent no-op, cmds=%+v stdout:\n%s", ts.fake.cmds, stdout)
+	}
+
+	// Seed pi-mcp-adapter + competing memory plugin and verify scan surfaces both.
+	writeTestFile(t, filepath.Join(ts.home, ".pi", "agent", "settings.json"), `{"packages":["npm:pi-mcp-adapter@7.0.1","npm:claude-mem@1.0.0"]}`)
+	scan, statuses := InspectHarnesses(ts.env)
+	var piSt HarnessStatus
+	for _, st := range statuses {
+		if st.Name == "pi" {
+			piSt = st
+		}
+	}
+	hasAdapter, hasCompeting := false, false
+	for _, f := range piSt.Findings {
+		if f.Code == harnesscan.CodeShadowedByPiMCPAdapter {
+			hasAdapter = true
+		}
+	}
+	if piScan := scan.Harness("pi"); piScan != nil {
+		for _, f := range piScan.Findings {
+			if f.Code == harnesscan.CodeCompetingPlugin {
+				hasCompeting = true
+			}
+		}
+	}
+	if !hasAdapter || !hasCompeting {
+		t.Fatalf("expected adapter+competing findings (hasAdapter=%t hasCompeting=%t) in %+v", hasAdapter, hasCompeting, piSt.Findings)
+	}
+	_, stdout, _ = ts.runSetup(t, Options{Yes: true, Harness: "pi", Skill: SkillScopeOff})
+	if !strings.Contains(stdout, "pi-mcp-adapter") {
+		t.Fatalf("setup output missing pi-mcp-adapter note:\n%s", stdout)
+	}
+}
+
+func TestDarwinAbsolutePathPreservesSymlinksAndSkillUsesBareName(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test requires Unix")
+	}
+	ts := newTestSetup(t, "claude")
+	ts.env.GOOS = "darwin"
+	cellar := filepath.Join(filepath.Dir(ts.binDir), "Cellar", "webtile-track", "0.1.2", "bin")
+	if err := os.MkdirAll(cellar, 0o755); err != nil { //nolint:gosec // G301: test dir.
+		t.Fatal(err)
+	}
+	realBin := filepath.Join(cellar, "webtile-track")
+	if err := os.WriteFile(realBin, []byte("bin"), 0o755); err != nil { //nolint:gosec // G306: test bin.
+		t.Fatal(err)
+	}
+	if err := os.Remove(ts.exePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realBin, ts.exePath); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := ts.exePath
+	ts.exePath = realBin
+	ts.onPath["webtile-track"] = linkPath
+	ts.env.Argv0 = linkPath
+
+	registered, skillCmd, err := setupCommands(ts.env)
+	if err != nil {
+		t.Fatalf("setupCommands: %v", err)
+	}
+	if registered != linkPath {
+		t.Fatalf("darwin registered = %q, want stable symlink %q", registered, linkPath)
+	}
+	if skillCmd != setupBareCommand {
+		t.Fatalf("darwin skillCmd = %q, want bare %q", skillCmd, setupBareCommand)
+	}
+
+	child := setupChildEnv([]string{"PATH=/usr/bin:/bin", "CLAUDE_CONFIG_DIR=./cfg", "WEBTILE_TRACK_SECRET=x"}, ts.cwd, ts.home, "darwin")
+	envMap := envLookup(child)
+	if envMap("WEBTILE_TRACK_SECRET") != "" {
+		t.Fatalf("WEBTILE_* not scrubbed from childEnv")
+	}
+	if envMap("CLAUDE_CONFIG_DIR") != filepath.Join(ts.cwd, "cfg") {
+		t.Fatalf("CLAUDE_CONFIG_DIR = %q, want %q", envMap("CLAUDE_CONFIG_DIR"), filepath.Join(ts.cwd, "cfg"))
+	}
+	if !strings.Contains(envMap("PATH"), "/opt/homebrew/bin") {
+		t.Fatalf("darwin child PATH missing /opt/homebrew/bin: %q", envMap("PATH"))
+	}
+}
+
+func TestCodexEnvVarsProjectScopeAndSymlinkPreservation(t *testing.T) {
+	t.Parallel()
+	t.Run("fresh setup adds env_vars, detects project scope, and second run is idempotent", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t, "codex")
+		writeTestFile(t, filepath.Join(ts.cwd, ".codex", "config.toml"), "[mcp_servers.webtile-track]\ncommand = \"webtile-track\"\nargs = [\"mcp\"]\n")
+
+		_, statuses := InspectHarnesses(ts.env)
+		var codexSt HarnessStatus
+		for _, st := range statuses {
+			if st.Name == "codex" {
+				codexSt = st
+			}
+		}
+		if !codexSt.Installed || codexSt.Connected || codexSt.OtherScope != "project" {
+			t.Fatalf("codex project-scope status = %+v, want Installed=true Connected=false OtherScope=project", codexSt)
+		}
+
+		code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "codex", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("codex add exit = %d (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+		}
+		raw := readTestFile(t, ts.fake.configFile("codex"))
+		want := `env_vars = ["XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]`
+		if !strings.Contains(raw, want) {
+			t.Fatalf("codex config missing env_vars:\n%s", raw)
+		}
+
+		ts.fake.cmds = nil
+		code, stdout, stderr = ts.runSetup(t, Options{Yes: true, Harness: "codex", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("rerun exit = %d (stderr=%q)", code, stderr)
+		}
+		if len(ts.fake.cmds) != 0 || !strings.Contains(stdout, "already added, not touched") {
+			t.Fatalf("expected idempotent rerun, cmds=%+v stdout:\n%s", ts.fake.cmds, stdout)
+		}
+	})
+
+	t.Run("editCodexEnvVars preserves symlink target and mode and refuses dangling links", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink test requires Unix")
+		}
+		ts := newTestSetup(t, "codex")
+		dotDir := filepath.Join(t.TempDir(), "dotfiles")
+		if err := os.MkdirAll(dotDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(dotDir, "codex.toml")
+		initial := "model = \"x\"\n[mcp_servers.webtile-track]\ncommand = \"" + ts.exePath + "\"\nargs = [\"mcp\"]\n"
+		if err := os.WriteFile(target, []byte(initial), 0o640); err != nil { //nolint:gosec // G306: testing mode preservation.
+			t.Fatal(err)
+		}
+		// WriteFile applies the umask; set the mode explicitly so the test does not depend on umask 077.
+		if err := os.Chmod(target, 0o640); err != nil { //nolint:gosec // G302: testing mode preservation.
+			t.Fatal(err)
+		}
+		link := ts.fake.configFile("codex")
+		if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := editCodexEnvVars(link, codexForwardedEnv, ts.env.scanEnv()); err != nil {
+			t.Fatalf("editCodexEnvVars(symlink): %v", err)
+		}
+		linfo, err := os.Lstat(link)
+		if err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("link %s is no longer a symlink (err=%v)", link, err)
+		}
+		tinfo, err := os.Stat(target)
+		if err != nil || tinfo.Mode().Perm() != 0o640 {
+			t.Fatalf("target mode = %o (err=%v), want 0640", tinfo.Mode().Perm(), err)
+		}
+		if got := readTestFile(t, target); !strings.Contains(got, `env_vars = ["XDG_RUNTIME_DIR"`) {
+			t.Fatalf("target missing env_vars:\n%s", got)
+		}
+
+		danglingTarget := filepath.Join(dotDir, "missing", "codex.toml")
+		danglingLink := filepath.Join(t.TempDir(), "config.toml")
+		if err := os.Symlink(danglingTarget, danglingLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := editCodexEnvVars(danglingLink, codexForwardedEnv, ts.env.scanEnv()); err == nil {
+			t.Fatal("editCodexEnvVars succeeded on dangling symlink")
+		}
+		if _, err := os.Lstat(filepath.Dir(danglingTarget)); !os.IsNotExist(err) {
+			t.Fatalf("dangling symlink parent was unexpectedly created")
+		}
+	})
+}
+
+func TestRelativeConfigDirVarsResolveAgainstCwdAndSkillMode0644(t *testing.T) {
+	t.Parallel()
+	ts := newTestSetup(t, "claude", "codex", "pi")
+	ts.envVars["CLAUDE_CONFIG_DIR"] = "./rel-claude"
+	ts.envVars["CODEX_HOME"] = "./rel-codex"
+	ts.envVars["PI_CODING_AGENT_DIR"] = "./rel-pi"
+
+	code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Hooks: "on"})
+	if code != ExitOK {
+		t.Fatalf("exit = %d (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+	}
+
+	wantSkills := []string{
+		filepath.Join(ts.cwd, "rel-claude", "skills", agentskill.SkillName(), agentskill.FileName),
+		filepath.Join(ts.cwd, "rel-codex", "skills", agentskill.SkillName(), agentskill.FileName),
+		filepath.Join(ts.cwd, "rel-pi", "skills", agentskill.SkillName(), agentskill.FileName),
+	}
+	for _, p := range wantSkills {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Errorf("expected skill at %s: %v", p, err)
+			continue
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != skillFileMode {
+			t.Errorf("skill %s mode = %o, want %o", p, info.Mode().Perm(), skillFileMode)
+		}
+	}
+	// Verify Codex hooks landed in resolved CODEX_HOME, NOT ~/.codex/hooks.json.
+	if !fileExists(filepath.Join(ts.cwd, "rel-codex", "hooks.json")) {
+		t.Fatalf("expected Codex hooks in %s", filepath.Join(ts.cwd, "rel-codex", "hooks.json"))
+	}
+	if fileExists(filepath.Join(ts.home, ".codex", "hooks.json")) {
+		t.Fatalf("Codex hooks leaked into default ~/.codex/hooks.json")
+	}
+	// Verify child CLI commands received absolute resolved paths in environ.
+	for _, c := range ts.fake.cmds {
+		ev := envLookup(c.environ)
+		if ev("CLAUDE_CONFIG_DIR") != filepath.Join(ts.cwd, "rel-claude") {
+			t.Errorf("%s saw CLAUDE_CONFIG_DIR=%q", c.bin, ev("CLAUDE_CONFIG_DIR"))
+		}
+		if ev("CODEX_HOME") != filepath.Join(ts.cwd, "rel-codex") {
+			t.Errorf("%s saw CODEX_HOME=%q", c.bin, ev("CODEX_HOME"))
+		}
+		if ev("PI_CODING_AGENT_DIR") != filepath.Join(ts.cwd, "rel-pi") {
+			t.Errorf("%s saw PI_CODING_AGENT_DIR=%q", c.bin, ev("PI_CODING_AGENT_DIR"))
+		}
+	}
+	// --yes leaves the update check off (no setting file written).
+	if _, found, err := selfupdate.ReadSetting(selfupdate.SettingPathIn(ts.cfg)); err != nil || found {
+		t.Fatalf("--yes wrote update-check setting: found=%t err=%v", found, err)
+	}
+}
+
+func TestSkippedHarnessWritesNoOrphanHooksAndOpencodeRollsBack(t *testing.T) {
+	t.Parallel()
+	t.Run("skipped harness gets zero orphan hooks even if config dir exists", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t, "claude") // codex and agy NOT installed
+		if err := os.MkdirAll(filepath.Join(ts.home, ".codex"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(ts.home, ".gemini", "config"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Hooks: "on"})
+		if code != ExitOK {
+			t.Fatalf("exit = %d (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+		}
+		if fileExists(filepath.Join(ts.home, ".codex", "hooks.json")) {
+			t.Fatal("wrote orphan codex hooks.json for skipped codex harness")
+		}
+		if fileExists(filepath.Join(ts.home, ".gemini", "config", "hooks.json")) {
+			t.Fatal("wrote orphan agy hooks.json for skipped agy harness")
+		}
+	})
+
+	t.Run("opencode verification failure rolls back config", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t, "opencode")
+		cfgPath := ts.fake.configFile("opencode")
+		orig := `{"mcp":{"existing":{"type":"local","command":["echo"]}}}`
+		writeTestFile(t, cfgPath, orig)
+		ts.fake.opencodeRejects = func(string) string { return "Invalid input mcp.servers.type" }
+
+		code, _, stderr := ts.runSetup(t, Options{Yes: true, Harness: "opencode", Skill: SkillScopeOff})
+		if code != ExitFailure {
+			t.Fatalf("expected ExitFailure on opencode verify failure, got %d", code)
+		}
+		if !strings.Contains(stderr, "restored the previous opencode config") {
+			t.Fatalf("stderr missing restore note: %q", stderr)
+		}
+		if got := readTestFile(t, cfgPath); got != orig {
+			t.Fatalf("opencode config not restored:\ngot:  %s\nwant: %s", got, orig)
+		}
+	})
+
+	t.Run("opencode 1.x version gate runs at apply time and skips without failing", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t, "opencode")
+		ts.fake.versions["opencode"] = "opencode 1.4.2"
+		code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "opencode", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("opencode 1.x gate exit = %d, want 0 (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "older than 2.3") {
+			t.Fatalf("stdout missing version skip message:\n%s", stdout)
+		}
+	})
+}

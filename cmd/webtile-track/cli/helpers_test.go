@@ -313,12 +313,13 @@ func fakeSetupEnv(t *testing.T, euid int) setup.Env {
 		UserCacheDir:  func() (string, error) { return filepath.Join(home, ".cache"), nil },
 		Cwd:           home,
 		Getenv:        func(string) string { return "" },
+		Environ:       func() []string { return nil },
 		LookPath:      func(string) (string, error) { return "", exec.ErrNotFound },
 		Executable:    func() (string, error) { return filepath.Join(home, "bin", brand.BinaryName), nil },
 		Euid:          euid,
 		OpenTerminal:  func() (io.ReadCloser, error) { return nil, errors.New("no terminal in tests") },
 		Now:           time.Now,
-		RunCommand: func(context.Context, string, string, []string) (setup.CommandResult, error) {
+		RunCommand: func(context.Context, string, string, []string, []string) (setup.CommandResult, error) {
 			return setup.CommandResult{}, errors.New("harness commands are disabled in tests")
 		},
 	}

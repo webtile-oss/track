@@ -375,6 +375,53 @@ func TestDoctorReportsChecksWithoutFailing(t *testing.T) {
 	}
 }
 
+func TestDoctorJSONCarriesScanAndFailsOnENOENTCommand(t *testing.T) {
+	isolateUserDirs(t)
+	env := fakeSetupEnv(t, 1000)
+	binDir := filepath.Join(env.Home, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // G306: fake executable in t.TempDir.
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(env.Home, ".claude.json"), []byte(`{"mcpServers":{"webtile-track":{"command":"/nonexistent/webtile-track","args":["mcp"]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env.Getenv = func(k string) string {
+		if k == "PATH" {
+			return binDir
+		}
+		return ""
+	}
+	overrideSetupEnv(t, env)
+
+	ws := t.TempDir()
+	code, stdout, stderr := runCLI(t, Deps{}, "doctor", "--json", "--workspace", ws, "--listen", freeTCPAddr(t))
+	if code != exitFailure {
+		t.Fatalf("doctor --json on ENOENT exit = %d, want %d; stdout=%q stderr=%q", code, exitFailure, stdout, stderr)
+	}
+	var report doctorReport
+	if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+		t.Fatalf("unmarshal doctor --json: %v\n%s", err, stdout)
+	}
+	if report.OK {
+		t.Fatalf("doctor report.OK = true, want false on ENOENT command")
+	}
+	if report.Scan == nil || report.Scan.Product != "webtile-track" {
+		t.Fatalf("doctor report.Scan missing or wrong product: %+v", report.Scan)
+	}
+	foundBroken := false
+	for _, h := range report.Harnesses {
+		if h.Name == "claude" && h.Broken && !h.Connected {
+			foundBroken = true
+		}
+	}
+	if !foundBroken {
+		t.Fatalf("doctor report.Harnesses did not mark claude broken: %+v", report.Harnesses)
+	}
+}
+
 func TestSetupRefusesRootUnlessAllowed(t *testing.T) {
 	isolateUserDirs(t)
 	overrideSetupEnv(t, fakeSetupEnv(t, 0))

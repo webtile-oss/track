@@ -43,7 +43,7 @@ func bindConnectFlags(fs *flag.FlagSet, standalone bool) *connectFlags {
 	if standalone {
 		fs.BoolVar(&cf.standalone, "standalone", false, "run the storage engine in this process instead of the shared daemon")
 	}
-	fs.StringVar(&cf.socket, "socket", "", "daemon Unix socket path (default $XDG_RUNTIME_DIR/webtile/track/daemon.sock)")
+	fs.StringVar(&cf.socket, "socket", "", "daemon Unix socket path (default under $XDG_RUNTIME_DIR or user cache dir)")
 	fs.StringVar(&cf.listen, "listen", "", "daemon loopback TCP address host:port, used instead of the socket when --socket is not set (default 127.0.0.1:4245)")
 	fs.StringVar(&cf.authToken, "auth-token", "", "Bearer token for an authenticated daemon (default: the per-user token; prefer the "+brand.EnvVar("AUTH_TOKEN")+" environment variable)")
 	return cf

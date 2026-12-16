@@ -434,3 +434,281 @@ func TestSkippedHarnessWritesNoOrphanHooksAndOpencodeRollsBack(t *testing.T) {
 		}
 	})
 }
+
+func TestOpencodeDualInstallContract(t *testing.T) {
+	t.Parallel()
+
+	t.Run("active 2.x with stale secondary 1.x succeeds and warns without running debug config on 1.x", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t, "opencode")
+		activeBin := filepath.Join(ts.binDir, "opencode")
+		staleBin := filepath.Join(ts.home, ".bun", "bin", "opencode")
+		if err := os.MkdirAll(filepath.Dir(staleBin), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(staleBin, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // G306: fake executable in t.TempDir.
+			t.Fatal(err)
+		}
+		ts.fake.versions[activeBin] = "opencode v2.5.1"
+		ts.fake.versions[staleBin] = "1.14.28"
+
+		cfgPath := ts.fake.configFile("opencode")
+		writeTestFile(t, cfgPath, `{"provider":{}}`)
+
+		code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "opencode", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+		}
+		if strings.Contains(stdout+stderr, "\x1b") {
+			t.Fatalf("output contains ANSI escapes:\nstdout=%q\nstderr=%q", stdout, stderr)
+		}
+		if got := readTestFile(t, cfgPath); !strings.Contains(got, `"webtile-track"`) {
+			t.Fatalf("opencode config rolled back or missing server: %s", got)
+		}
+		staleVersionCalls := 0
+		for _, c := range ts.fake.cmds {
+			if c.bin != staleBin {
+				continue
+			}
+			if slices.Equal(c.args, []string{"--version"}) {
+				staleVersionCalls++
+				continue
+			}
+			t.Fatalf("stale 1.x binary received unexpected command %v (must only receive --version)", c.args)
+		}
+		if staleVersionCalls != 1 {
+			t.Fatalf("stale 1.x --version calls = %d, want 1", staleVersionCalls)
+		}
+		wantNote := "    note: older opencode 1.14.28 at " + staleBin + " cannot read opencode 2.x config (opencode v2.5.1 at " + activeBin + " is verified); upgrade or remove the older copy"
+		if !strings.Contains(stdout, "opencode (opencode): added\n"+wantNote+"\n") {
+			t.Fatalf("stdout missing added + note:\n%s", stdout)
+		}
+		if strings.Contains(stdout, "opencode opencode ") {
+			t.Fatalf("stdout duplicated opencode prefix:\n%s", stdout)
+		}
+	})
+
+	t.Run("active 1.x with secondary 2.x skips cleanly and leaves config untouched", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t, "opencode")
+		activeBin := filepath.Join(ts.binDir, "opencode")
+		secBin := filepath.Join(ts.home, ".opencode", "bin", "opencode")
+		if err := os.MkdirAll(filepath.Dir(secBin), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(secBin, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // G306: fake executable in t.TempDir.
+			t.Fatal(err)
+		}
+		ts.fake.versions[activeBin] = "1.14.28"
+		ts.fake.versions[secBin] = "opencode v2.5.1"
+
+		cfgPath := ts.fake.configFile("opencode")
+		orig := `{"mcp":{"existing":{"type":"local","command":["echo"]}}}`
+		writeTestFile(t, cfgPath, orig)
+
+		code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "opencode", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("exit = %d, want 0 (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+		}
+		if strings.Contains(stdout, "opencode (opencode): added") {
+			t.Fatalf("active 1.x must never report added:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "opencode (opencode): skipped, opencode 1.14.28 is older than 2.3") {
+			t.Fatalf("stdout missing skip message:\n%s", stdout)
+		}
+		if got := readTestFile(t, cfgPath); got != orig {
+			t.Fatalf("config modified on skip:\ngot:  %s\nwant: %s", got, orig)
+		}
+	})
+
+	t.Run("active 2.x verification failure with ANSI stderr or omitted server restores config and exits 1", func(t *testing.T) {
+		t.Parallel()
+		t.Run("ANSI error", func(t *testing.T) {
+			t.Parallel()
+			ts := newTestSetup(t, "opencode")
+			ts.fake.versions["opencode"] = "opencode v2.5.1"
+			cfgPath := ts.fake.configFile("opencode")
+			orig := `{"provider":{}}`
+			writeTestFile(t, cfgPath, orig)
+			ts.fake.opencodeRejects = func(string) string {
+				return "\x1b[91m\x1b[1mError: \x1b[0mConfig file is invalid\n\x1b[33mBad schema\x1b[0m"
+			}
+
+			code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "opencode", Skill: SkillScopeOff})
+			if code != ExitFailure {
+				t.Fatalf("exit = %d, want ExitFailure", code)
+			}
+			if strings.Contains(stdout, "opencode (opencode): added") {
+				t.Fatalf("failed active opencode must never report added:\n%s", stdout)
+			}
+			if strings.Contains(stdout+stderr, "\x1b") {
+				t.Fatalf("output contains ANSI escapes:\nstdout=%q\nstderr=%q", stdout, stderr)
+			}
+			if !strings.Contains(stderr, "Error: Config file is invalid; Bad schema") || !strings.Contains(stderr, "restored the previous opencode config") {
+				t.Fatalf("stderr missing stripped error or restore note: %q", stderr)
+			}
+			if got := readTestFile(t, cfgPath); got != orig {
+				t.Fatalf("config not restored:\ngot:  %s\nwant: %s", got, orig)
+			}
+		})
+
+		t.Run("omitted server", func(t *testing.T) {
+			t.Parallel()
+			ts := newTestSetup(t, "opencode")
+			ts.fake.versions["opencode"] = "opencode v2.5.1"
+			cfgPath := ts.fake.configFile("opencode")
+			orig := `{"provider":{}}`
+			writeTestFile(t, cfgPath, orig)
+			ts.fake.opencodeOmitsServer = func(string) bool { return true }
+
+			code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "opencode", Skill: SkillScopeOff})
+			if code != ExitFailure {
+				t.Fatalf("exit = %d, want ExitFailure", code)
+			}
+			if strings.Contains(stdout, "opencode (opencode): added") {
+				t.Fatalf("failed active opencode must never report added:\n%s", stdout)
+			}
+			if !strings.Contains(stderr, "does not see webtile-track in the opencode config") || !strings.Contains(stderr, "restored the previous opencode config") {
+				t.Fatalf("stderr missing omit error or restore note: %q", stderr)
+			}
+			if got := readTestFile(t, cfgPath); got != orig {
+				t.Fatalf("config not restored:\ngot:  %s\nwant: %s", got, orig)
+			}
+		})
+	})
+
+	t.Run("dual 2.x binaries emit zero warnings when both pass and non-fatal note when secondary fails", func(t *testing.T) {
+		t.Parallel()
+		t.Run("both pass", func(t *testing.T) {
+			t.Parallel()
+			ts := newTestSetup(t, "opencode")
+			activeBin := filepath.Join(ts.binDir, "opencode")
+			secDir := filepath.Join(t.TempDir(), "extra-bin")
+			if err := os.MkdirAll(secDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			secBin := filepath.Join(secDir, "opencode")
+			if err := os.WriteFile(secBin, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // G306: fake executable in t.TempDir.
+				t.Fatal(err)
+			}
+			ts.envVars["PATH"] = ts.binDir + string(os.PathListSeparator) + secDir
+			ts.fake.versions[activeBin] = "opencode v2.5.1"
+			ts.fake.versions[secBin] = "opencode v2.5.0"
+
+			code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "opencode", Skill: SkillScopeOff})
+			if code != ExitOK {
+				t.Fatalf("exit = %d, want 0 (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+			}
+			_, afterAdded, ok := strings.Cut(stdout, "opencode (opencode): added\n")
+			if !ok {
+				t.Fatalf("stdout missing added line:\n%s", stdout)
+			}
+			if strings.Contains(afterAdded, "    note:") {
+				t.Fatalf("unexpected secondary warning when both 2.x copies passed:\n%s", afterAdded)
+			}
+		})
+
+		t.Run("secondary 2.x fails without rollback", func(t *testing.T) {
+			t.Parallel()
+			ts := newTestSetup(t, "opencode")
+			activeBin := filepath.Join(ts.binDir, "opencode")
+			secDir := filepath.Join(t.TempDir(), "extra-bin")
+			if err := os.MkdirAll(secDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			secBin := filepath.Join(secDir, "opencode")
+			if err := os.WriteFile(secBin, []byte("#!/bin/sh\n"), 0o755); err != nil { //nolint:gosec // G306: fake executable in t.TempDir.
+				t.Fatal(err)
+			}
+			ts.envVars["PATH"] = ts.binDir + string(os.PathListSeparator) + secDir
+			ts.fake.versions[activeBin] = "opencode v2.5.1"
+			ts.fake.versions[secBin] = "opencode v2.5.0"
+			ts.fake.opencodeRejects = func(bin string) string {
+				if bin == secBin {
+					return "\x1b[91m\x1b[1mError: \x1b[0msecondary boom"
+				}
+				return ""
+			}
+
+			code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "opencode", Skill: SkillScopeOff})
+			if code != ExitOK {
+				t.Fatalf("exit = %d, want 0 (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+			}
+			if strings.Contains(stdout+stderr, "\x1b") {
+				t.Fatalf("output contains ANSI escapes:\nstdout=%q\nstderr=%q", stdout, stderr)
+			}
+			_, afterAdded, ok := strings.Cut(stdout, "opencode (opencode): added\n")
+			if !ok {
+				t.Fatalf("stdout missing added line:\n%s", stdout)
+			}
+			wantNote := "    note: secondary opencode v2.5.0 at " + secBin + " cannot read the opencode config (Error: secondary boom)"
+			if !strings.Contains(afterAdded, wantNote) {
+				t.Fatalf("post-apply output missing %q:\n%s", wantNote, afterAdded)
+			}
+			if got := readTestFile(t, ts.fake.configFile("opencode")); !strings.Contains(got, `"webtile-track"`) {
+				t.Fatalf("config rolled back on secondary 2.x warning: %s", got)
+			}
+		})
+	})
+
+	t.Run("snapshot and restore cover .opencode/opencode.json{,c} and ignore relative XDG_CONFIG_HOME", func(t *testing.T) {
+		t.Parallel()
+		for _, rel := range []string{".opencode/opencode.json", ".opencode/opencode.jsonc"} {
+			t.Run(rel, func(t *testing.T) {
+				t.Parallel()
+				ts := newTestSetup(t, "opencode")
+				xdg := filepath.Join(t.TempDir(), "xdg-cfg")
+				ts.envVars["XDG_CONFIG_HOME"] = xdg
+				cfgPath := filepath.Join(xdg, "opencode", filepath.FromSlash(rel))
+				orig := `{"mcp":{}}`
+				writeTestFile(t, cfgPath, orig)
+				ts.fake.opencodeConfigOverride = cfgPath
+				ts.fake.opencodeRejects = func(string) string { return "active verification failed" }
+
+				code, _, stderr := ts.runSetup(t, Options{Yes: true, Harness: "opencode", Skill: SkillScopeOff})
+				if code != ExitFailure {
+					t.Fatalf("exit = %d, want ExitFailure (stderr=%q)", code, stderr)
+				}
+				if got := readTestFile(t, cfgPath); got != orig {
+					t.Fatalf("%s not restored:\ngot:  %s\nwant: %s", rel, got, orig)
+				}
+			})
+		}
+
+		home := filepath.Join(t.TempDir(), "home")
+		files := opencodeConfigFiles(Env{
+			Home:   home,
+			Getenv: func(k string) string { return map[string]string{"XDG_CONFIG_HOME": "relative/xdg"}[k] },
+		})
+		wantDir := filepath.Join(home, ".config", "opencode")
+		want := []string{
+			filepath.Join(wantDir, "opencode.json"),
+			filepath.Join(wantDir, "opencode.jsonc"),
+			filepath.Join(wantDir, ".opencode", "opencode.json"),
+			filepath.Join(wantDir, ".opencode", "opencode.jsonc"),
+			filepath.Join(wantDir, "config.json"),
+		}
+		if !slices.Equal(files, want) {
+			t.Fatalf("opencodeConfigFiles(relative XDG) = %v, want %v", files, want)
+		}
+	})
+}
+
+func TestOpencodeLabel(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{in: "opencode v2.5.1", want: "opencode v2.5.1"},
+		{in: "opencode 2.4.0", want: "opencode 2.4.0"},
+		{in: "1.14.28", want: "opencode 1.14.28"},
+		{in: "\x1b[1mopencode v2.5.1\x1b[0m", want: "opencode v2.5.1"},
+		{in: "", want: "opencode"},
+	}
+	for _, tt := range tests {
+		if got := opencodeLabel(tt.in); got != tt.want {
+			t.Errorf("opencodeLabel(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}

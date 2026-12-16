@@ -420,9 +420,11 @@ type setupPlan struct {
 }
 
 // setupStep is one command or file mutation in a setupPlan.
+// notes optionally collects non-fatal warnings emitted after a successful apply.
 type setupStep struct {
-	show string
-	run  func(ctx context.Context) error
+	show  string
+	run   func(ctx context.Context) error
+	notes *[]string
 }
 
 // isolatedFolder creates the empty temporary working directory lazily on the first harness CLI command
@@ -1015,11 +1017,14 @@ func (r setupRun) commandStep(tool setupTool, bin, verb string, args []string) s
 	}
 }
 
-// verifiedAddStep snapshots opencode global configs before add, verifies every installed copy can read the
-// updated config, and restores the previous files on any error.
+// verifiedAddStep snapshots opencode global configs before add, verifies the active binary can read
+// the updated config (restoring the previous files on error), and surfaces secondary-install issues
+// as non-fatal notes.
 func (r setupRun) verifiedAddStep(tool setupTool, bin string, args []string) setupStep {
+	var notes []string
 	return setupStep{
-		show: quoteCommand(append([]string{tool.bin}, args...)),
+		show:  quoteCommand(append([]string{tool.bin}, args...)),
+		notes: &notes,
 		run: func(ctx context.Context) error {
 			dir, err := r.isolated.path()
 			if err != nil {
@@ -1034,10 +1039,16 @@ func (r setupRun) verifiedAddStep(tool setupTool, bin string, args []string) set
 			if err == nil && res.ExitCode != 0 {
 				err = res.describe(fmt.Sprintf("%s exited with status %d", tool.bin, res.ExitCode))
 			}
+			var warnings []string
 			if err == nil {
-				err = verifyOpencodeReaders(ctx, r.env, dir, opencodeBinaries(r.env, bin))
+				var scanned []harnesscan.Binary
+				if h := r.scan.Harness(tool.name); h != nil {
+					scanned = h.Binaries
+				}
+				warnings, err = verifyOpencodeReaders(ctx, r.env, dir, opencodeBinaries(r.env, bin, scanned))
 			}
 			if err == nil {
+				notes = append(notes[:0], warnings...)
 				return nil
 			}
 			if rerr := restoreFiles(snaps); rerr != nil {
@@ -1103,13 +1114,29 @@ func applySetupPlans(ctx context.Context, plans []setupPlan, undo bool, stdout, 
 			_, _ = fmt.Fprintf(stderr, "%s: setup: %s: %v\n", brand.BinaryName, p.label, err)
 		case undo || p.verb == "remove":
 			_, _ = fmt.Fprintf(stdout, "%s: removed\n", p.label)
+			writeApplyNotes(stdout, p.steps)
 		case p.verb == "update":
 			_, _ = fmt.Fprintf(stdout, "%s: updated\n", p.label)
+			writeApplyNotes(stdout, p.steps)
 		default:
 			_, _ = fmt.Fprintf(stdout, "%s: added\n", p.label)
+			writeApplyNotes(stdout, p.steps)
 		}
 	}
 	return failures
+}
+
+// writeApplyNotes prints non-fatal post-apply notes indented with four spaces so summary parsers
+// treat them as advisory details attached to the preceding status line.
+func writeApplyNotes(w io.Writer, steps []setupStep) {
+	for _, step := range steps {
+		if step.notes == nil {
+			continue
+		}
+		for _, note := range *step.notes {
+			_, _ = fmt.Fprintf(w, "    note: %s\n", stripANSI(note))
+		}
+	}
 }
 
 // runSetupSteps executes steps sequentially and stops at the first error.

@@ -30,15 +30,17 @@ type recordedCmd struct {
 // harness config files under home (respecting config-dir overrides in environ) so harnesscan inspects
 // genuine on-disk state, while recording every CLI command for assertions.
 type fakeHarness struct {
-	t               *testing.T
-	home            string
-	cwd             string
-	envVars         map[string]string
-	servers         map[string]map[string]fakeServerEntry
-	versions        map[string]string
-	opencodeRejects func(bin string) string
-	calls           []string
-	cmds            []recordedCmd
+	t                      *testing.T
+	home                   string
+	cwd                    string
+	envVars                map[string]string
+	servers                map[string]map[string]fakeServerEntry
+	versions               map[string]string
+	opencodeRejects        func(bin string) string
+	opencodeOmitsServer    func(bin string) bool
+	opencodeConfigOverride string
+	calls                  []string
+	cmds                   []recordedCmd
 }
 
 type fakeServerEntry struct {
@@ -99,6 +101,9 @@ func (f *fakeHarness) configFileFor(cli string, getenv func(string) string) stri
 	case "pi":
 		return filepath.Join(dirOr("PI_CODING_AGENT_DIR", filepath.Join(f.home, ".pi", "agent")), "mcp.json")
 	case "opencode":
+		if f.opencodeConfigOverride != "" {
+			return f.opencodeConfigOverride
+		}
 		base := dirOr("XDG_CONFIG_HOME", filepath.Join(f.home, ".config"))
 		return filepath.Join(base, "opencode", "opencode.json")
 	default:
@@ -290,12 +295,18 @@ func (f *fakeHarness) jsonCLI(cli string, args []string, getenv func(string) str
 func (f *fakeHarness) opencode(bin string, args []string, getenv func(string) string) CommandResult {
 	switch {
 	case len(args) == 1 && args[0] == "--version":
+		if v, ok := f.versions[bin]; ok {
+			return CommandResult{Stdout: v + "\n"}
+		}
 		return CommandResult{Stdout: f.versions["opencode"] + "\n"}
 	case len(args) >= 2 && args[0] == "debug" && args[1] == "config":
 		if f.opencodeRejects != nil {
 			if msg := f.opencodeRejects(bin); msg != "" {
 				return CommandResult{Stderr: msg, ExitCode: 1}
 			}
+		}
+		if f.opencodeOmitsServer != nil && f.opencodeOmitsServer(bin) {
+			return CommandResult{Stdout: `[{"type":"document","path":"x","info":{"mcp":{"servers":{}}}}]`}
 		}
 		data, err := os.ReadFile(f.configFileFor("opencode", getenv))
 		if err != nil {

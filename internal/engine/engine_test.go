@@ -250,6 +250,10 @@ func TestUndoneEditBecomesDeadEnd(t *testing.T) {
 	runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: "s1", Phase: "pre", Files: []string{"pkg/x.go"}})
 	writeFile(t, ws, "pkg/x.go", original)
 	runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: "s1", Phase: "post", Files: []string{"pkg/x.go"}})
+	// Follow the reverted dead end with an actual fix so a net code diff exists at pass time.
+	runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: "s1", Phase: "pre", Files: []string{"pkg/x.go"}})
+	writeFile(t, ws, "pkg/x.go", "package pkg\n\nfunc X() int { return 2 }\n")
+	runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: "s1", Phase: "post", Files: []string{"pkg/x.go"}})
 
 	pass := runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: "s1", Phase: "post", Command: command, Output: "ok", ExitCode: 0, HasExit: true})
 	if pass.Action != "nudge_record" {
@@ -1657,5 +1661,141 @@ func TestReadOnlyServiceReadsExistingStoreWithoutWriting(t *testing.T) {
 	got := lookupStatus(t, ro, model.LookupRequest{Workspace: ws, ErrorOutput: "ro_unique_err"})
 	if got.Status != model.StatusFound || got.Cards[0].Card.ID != rec.ID {
 		t.Fatalf("read-only lookup = %+v, want found %s", got, rec.ID)
+	}
+}
+
+func TestDownvotedCardStoppedFromHookAndPrecheckInjection(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, ws, "pkg/a.go", "package pkg\n")
+	svc := newTestService(t)
+	errOut := "panic: runtime error: invalid memory address or nil pointer dereference\n\ngoroutine 1 [running]:\nexample.com/p/pkg.Fn(0x0)\n\t" + filepath.Join(ws, "pkg/a.go") + ":10 +0x10\n"
+	card := recordCard(t, svc, model.RecordRequest{
+		Workspace:   ws,
+		Title:       "misleading bad card",
+		ErrorOutput: errOut,
+		Files:       []string{"pkg/a.go"},
+		DeadEnds:    []string{"wrong advice"},
+		RootCause:   "wrong",
+		FixPattern:  "wrong",
+	})
+	for range 5 {
+		if _, err := svc.Feedback(t.Context(), model.FeedbackRequest{Workspace: ws, CardID: card.ID, Result: model.OutcomeFailed}); err != nil {
+			t.Fatalf("Feedback failed: %v", err)
+		}
+	}
+	post := runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: "s1", Phase: "post", Command: "go test", Output: errOut, ExitCode: 1, HasExit: true})
+	if post.Action != "silent" {
+		t.Fatalf("downvoted post hook = %+v, want silent", post)
+	}
+	pre := runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: "s1", Phase: "pre", Files: []string{"pkg/a.go"}})
+	if pre.Action != "silent" {
+		t.Fatalf("downvoted pre hook = %+v, want silent", pre)
+	}
+	preRes, err := svc.Precheck(t.Context(), model.PrecheckRequest{Workspace: ws, Files: []string{"pkg/a.go"}})
+	if err != nil {
+		t.Fatalf("Precheck: %v", err)
+	}
+	if preRes.Status != model.StatusNone {
+		t.Fatalf("downvoted precheck = %+v, want none", preRes)
+	}
+}
+
+func TestFlakyGuardRejectsNoOpCommentOnlyRevertAndDocOnlyEdits(t *testing.T) {
+	const command = "go test ./pkg"
+	const baseGo = "package pkg\nfunc Flaky() int { return 1 }\n"
+
+	cases := []struct {
+		name string
+		edit func(t *testing.T, svc *Service, ws, sid string)
+	}{
+		{
+			name: "no-op write",
+			edit: func(t *testing.T, svc *Service, ws, sid string) {
+				t.Helper()
+				runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: sid, Phase: "pre", Files: []string{"pkg/flaky.go"}})
+				runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: sid, Phase: "post", Files: []string{"pkg/flaky.go"}})
+			},
+		},
+		{
+			name: "comment-only edit",
+			edit: func(t *testing.T, svc *Service, ws, sid string) {
+				t.Helper()
+				runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: sid, Phase: "pre", Files: []string{"pkg/flaky.go"}})
+				writeFile(t, ws, "pkg/flaky.go", "package pkg\n// just a comment\nfunc Flaky() int { return 1 }\n/* block */\n")
+				runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: sid, Phase: "post", Files: []string{"pkg/flaky.go"}})
+			},
+		},
+		{
+			name: "edit then revert",
+			edit: func(t *testing.T, svc *Service, ws, sid string) {
+				t.Helper()
+				runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: sid, Phase: "pre", Files: []string{"pkg/flaky.go"}})
+				writeFile(t, ws, "pkg/flaky.go", "package pkg\nfunc Flaky() int { return 99 }\n")
+				runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: sid, Phase: "post", Files: []string{"pkg/flaky.go"}})
+				runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: sid, Phase: "pre", Files: []string{"pkg/flaky.go"}})
+				writeFile(t, ws, "pkg/flaky.go", baseGo)
+				runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: sid, Phase: "post", Files: []string{"pkg/flaky.go"}})
+			},
+		},
+		{
+			name: "unrelated doc-only edit",
+			edit: func(t *testing.T, svc *Service, ws, sid string) {
+				t.Helper()
+				writeFile(t, ws, "README.md", "# before\n")
+				runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: sid, Phase: "pre", Files: []string{"README.md"}})
+				writeFile(t, ws, "README.md", "# after\n")
+				runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: sid, Phase: "post", Files: []string{"README.md"}})
+			},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := t.TempDir()
+			writeFile(t, ws, "pkg/flaky.go", baseGo)
+			svc := newTestService(t)
+			sid := fmt.Sprintf("s%d", i)
+			errOut := "panic: flaky timeout error\n\ngoroutine 1 [running]:\nexample.com/p/pkg.Flaky(0x0)\n\t" + filepath.Join(ws, "pkg/flaky.go") + ":2 +0x10\n"
+			runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: sid, Phase: "post", Command: command, Output: errOut, ExitCode: 1, HasExit: true})
+			tc.edit(t, svc, ws, sid)
+			pass := runHook(t, svc, model.HookEventRequest{Workspace: ws, SessionID: sid, Phase: "post", Command: command, Output: "PASS", ExitCode: 0, HasExit: true})
+			if pass.Action != "silent" {
+				t.Fatalf("%s: pass action = %+v, want silent", tc.name, pass)
+			}
+			if drafts := mustInspect(t, svc, ws, "drafts").Drafts; len(drafts) != 0 {
+				t.Fatalf("%s: drafts = %d, want 0", tc.name, len(drafts))
+			}
+		})
+	}
+}
+
+func TestEpisodePersistsAcrossServiceRestartAndStandaloneHooks(t *testing.T) {
+	ws := t.TempDir()
+	dataDir := t.TempDir()
+	writeFile(t, ws, "pkg/x.go", "package pkg\nfunc X() int { return 0 }\n")
+	const command = "go test ./pkg"
+	const failure = "FAIL pkg/x.go:2: want 1 got 0"
+
+	// Process 1: failing command opens and persists the episode.
+	s1 := NewService(config.Default(), WithDataDir(dataDir))
+	runHook(t, s1, model.HookEventRequest{Workspace: ws, SessionID: "sess-persist", Phase: "post", Command: command, Output: failure, ExitCode: 1, HasExit: true})
+	_ = s1.Close()
+
+	// Process 2 (after restart): pre-edit + real code edit + post-edit hydrates and updates the episode.
+	s2 := NewService(config.Default(), WithDataDir(dataDir))
+	runHook(t, s2, model.HookEventRequest{Workspace: ws, SessionID: "sess-persist", Phase: "pre", Files: []string{"pkg/x.go"}})
+	writeFile(t, ws, "pkg/x.go", "package pkg\nfunc X() int { return 1 }\n")
+	runHook(t, s2, model.HookEventRequest{Workspace: ws, SessionID: "sess-persist", Phase: "post", Files: []string{"pkg/x.go"}})
+	_ = s2.Close()
+
+	// Process 3 (after another restart): passing command hydrates, verifies real code diff, saves draft, and deletes episode.
+	s3 := NewService(config.Default(), WithDataDir(dataDir))
+	defer func() { _ = s3.Close() }()
+	pass := runHook(t, s3, model.HookEventRequest{Workspace: ws, SessionID: "sess-persist", Phase: "post", Command: command, Output: "ok", ExitCode: 0, HasExit: true})
+	if pass.Action != "nudge_record" || pass.CardID == "" {
+		t.Fatalf("pass after restart = %+v, want nudge_record with draft ID", pass)
+	}
+	if drafts := mustInspect(t, s3, ws, "drafts").Drafts; len(drafts) != 1 || drafts[0].ID != pass.CardID {
+		t.Fatalf("drafts after restart = %+v, want 1 draft %s", drafts, pass.CardID)
 	}
 }

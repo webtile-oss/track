@@ -5,8 +5,10 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,6 +48,20 @@ func silentResponse() *model.HookEventResponse {
 	return &model.HookEventResponse{Action: actionSilent}
 }
 
+// hydrateEpisodes loads any unexpired persisted episodes for (l.ident.ID, sessionID) once per Service instance so
+// fail->edit->pass workflows survive daemon restarts and standalone hook invocations.
+func (s *Service) hydrateEpisodes(ctx context.Context, l *lease, sessionID string) {
+	if !s.episodes.needsHydrate(l.ident.ID, sessionID) {
+		return
+	}
+	recs, err := l.st.LoadEpisodes(ctx, sessionID, s.now().Add(-s.cfg.EpisodeTTL))
+	if err != nil {
+		s.logger.Debug("load persisted episodes", "repo_id", l.ident.ID, "error", err)
+		return
+	}
+	s.episodes.markHydrated(l.ident.ID, sessionID, recs)
+}
+
 // hookPre runs the precheck for the files of a pre-edit event and records their content for open episodes.
 func (s *Service) hookPre(ctx context.Context, req model.HookEventRequest) (*model.HookEventResponse, error) {
 	if len(req.Files) == 0 {
@@ -60,7 +76,14 @@ func (s *Service) hookPre(ctx context.Context, req model.HookEventRequest) (*mod
 	if len(files) == 0 {
 		return silentResponse(), nil
 	}
-	s.episodes.touch(l.ident.ID, req.SessionID, false, sampleFiles(l.ident.Root, files))
+	s.hydrateEpisodes(ctx, l, req.SessionID)
+	if s.episodes.hasOpenFor(l.ident.ID, req.SessionID) {
+		for _, rec := range s.episodes.touch(l.ident.ID, req.SessionID, false, sampleFiles(l.ident.Root, files)) {
+			if err := l.st.SaveEpisode(ctx, rec); err != nil {
+				s.logger.Debug("persist pre-edit episode", "repo_id", l.ident.ID, "error", err)
+			}
+		}
+	}
 	warnings, err := s.precheckFiles(ctx, l, files, false, s.cfg.MaxLookupCards)
 	if err != nil {
 		return nil, err
@@ -101,15 +124,26 @@ func (s *Service) hookFailure(ctx context.Context, req model.HookEventRequest) (
 		baseline, _ = s.passes.get(passKey{repoID: ident.ID, command: command})
 	}
 	sig := extractSignature(req.Output, baseline, ident, true)
-	if command != "" {
-		s.episodes.failed(episodeKey{repoID: ident.ID, sessionID: req.SessionID, command: command}, sig)
-	}
 
 	l, err := s.leaseFor(ctx, ident)
 	if err != nil {
 		return nil, err
 	}
 	defer l.release()
+	if command != "" {
+		s.hydrateEpisodes(ctx, l, req.SessionID)
+		var sigSamples []fileSample
+		if sigFiles := repoPathsFor(ident, sig.Files); len(sigFiles) > 0 {
+			sigSamples = sampleFiles(ident.Root, sigFiles)
+		}
+		rec, prune := s.episodes.failed(episodeKey{repoID: ident.ID, sessionID: req.SessionID, command: command}, sig, sigSamples)
+		if err := l.st.SaveEpisode(ctx, rec); err != nil {
+			s.logger.Debug("persist fail episode", "repo_id", ident.ID, "error", err)
+		} else if prune {
+			_ = l.st.PruneEpisodes(ctx, s.now().Add(-s.cfg.EpisodeTTL), maxEpisodes)
+		}
+	}
+
 	resp, err := s.lookupWith(ctx, l, model.LookupRequest{ErrorOutput: req.Output}, sig, lookupObserved)
 	if err != nil {
 		return nil, err
@@ -117,8 +151,8 @@ func (s *Service) hookFailure(ctx context.Context, req model.HookEventRequest) (
 	if resp.Status != model.StatusFound || len(resp.Cards) == 0 {
 		return silentResponse(), nil
 	}
-	top := resp.Cards[0]
-	if !injectable(top, sig.FPApp) {
+	top, ok := firstInjectable(resp.Cards, sig.FPApp)
+	if !ok {
 		return silentResponse(), nil
 	}
 	return &model.HookEventResponse{
@@ -154,10 +188,10 @@ func (s *Service) hookKnownFailure(ctx context.Context, req model.HookEventReque
 	if err != nil {
 		return nil, err
 	}
-	if len(cards) == 0 || !injectable(cards[0], sig.FPApp) {
+	top, ok := firstInjectable(cards, sig.FPApp)
+	if !ok {
 		return silentResponse(), nil
 	}
-	top := cards[0]
 	return &model.HookEventResponse{
 		Action:  actionInjectCard,
 		CardID:  top.Card.ID,
@@ -166,9 +200,25 @@ func (s *Service) hookKnownFailure(ctx context.Context, req model.HookEventReque
 	}, nil
 }
 
-// injectable reports whether the top retrieved card may be injected into agent context: a verified card, or a draft
-// whose fingerprint equals the failing run's exactly.
+// firstInjectable returns the highest-ranked card in cards that clears the injection trust and tier gate.
+func firstInjectable(cards []model.RetrievedCard, fpApp string) (model.RetrievedCard, bool) {
+	for _, c := range cards {
+		if injectable(c, fpApp) {
+			return c, true
+		}
+	}
+	return model.RetrievedCard{}, false
+}
+
+// injectable reports whether the retrieved card may be injected into agent context: it must clear the trust floor,
+// must not be stale, and must be either verified or a draft whose fingerprint equals the failing run's exactly.
 func injectable(top model.RetrievedCard, fpApp string) bool {
+	if top.Match.Freshness == model.FreshnessStale {
+		return false
+	}
+	if !model.TrustedForInjection(top.Card.Provenance.WorkedCount, top.Card.Provenance.FailedCount) {
+		return false
+	}
 	switch top.Card.Tier {
 	case model.TierVerified:
 		return true
@@ -180,8 +230,7 @@ func injectable(top model.RetrievedCard, fpApp string) bool {
 }
 
 // hookPass caches the scrubbed output of the passing command. When an open fail episode of the same command exists,
-// the flaky-run guard decides whether it becomes a draft: a pass with no intervening edit closes the episode and
-// saves nothing. A pass after an edit saves a draft card and asks the agent to promote it.
+// the flaky-run guard checks that a net substantive non-comment code diff exists before saving a draft card.
 func (s *Service) hookPass(ctx context.Context, req model.HookEventRequest) (*model.HookEventResponse, error) {
 	ident, err := repoid.Resolve(ctx, req.Workspace)
 	if err != nil {
@@ -194,16 +243,24 @@ func (s *Service) hookPass(ctx context.Context, req model.HookEventRequest) (*mo
 	scrubbed, _ := safety.ScrubText(req.Output)
 	s.passes.put(passKey{repoID: ident.ID, command: command}, scrubbed)
 
-	ep, ok := s.episodes.take(episodeKey{repoID: ident.ID, sessionID: req.SessionID, command: command})
-	if !ok || !ep.editedAfterFail {
-		return silentResponse(), nil
-	}
-
 	l, err := s.leaseFor(ctx, ident)
 	if err != nil {
 		return nil, err
 	}
 	defer l.release()
+	s.hydrateEpisodes(ctx, l, req.SessionID)
+
+	ep, ok := s.episodes.take(episodeKey{repoID: ident.ID, sessionID: req.SessionID, command: command})
+	if !ok {
+		return silentResponse(), nil
+	}
+	if err := l.st.DeleteEpisode(ctx, req.SessionID, command); err != nil {
+		s.logger.Debug("delete closed episode", "repo_id", ident.ID, "error", err)
+	}
+	if !ep.editedAfterFail || !ep.hasSubstantiveDiff(sampleFiles(ident.Root, ep.touched)) {
+		return silentResponse(), nil
+	}
+
 	draft, err := s.record(ctx, l, draftRequest(ep), ep.sig)
 	if err != nil {
 		return nil, err
@@ -248,8 +305,21 @@ func (s *Service) hookEdit(ctx context.Context, req model.HookEventRequest) (*mo
 		return nil, err
 	}
 	files := repoPathsFor(ident, req.Files)
-	if len(files) > 0 {
-		s.episodes.touch(ident.ID, req.SessionID, true, sampleFiles(ident.Root, files))
+	if len(files) == 0 {
+		return silentResponse(), nil
+	}
+	l, err := s.leaseFor(ctx, ident)
+	if err != nil {
+		return nil, err
+	}
+	defer l.release()
+	s.hydrateEpisodes(ctx, l, req.SessionID)
+	if s.episodes.hasOpenFor(ident.ID, req.SessionID) {
+		for _, rec := range s.episodes.touch(ident.ID, req.SessionID, true, sampleFiles(ident.Root, files)) {
+			if err := l.st.SaveEpisode(ctx, rec); err != nil {
+				s.logger.Debug("persist edit episode", "repo_id", ident.ID, "error", err)
+			}
+		}
 	}
 	return silentResponse(), nil
 }
@@ -279,28 +349,28 @@ func sampleFiles(root string, files []string) []fileSample {
 	}
 	defer func() { _ = dir.Close() }()
 	for _, f := range files {
-		content, ok := readBounded(dir, f)
-		out = append(out, fileSample{path: f, content: content, readable: ok})
+		content, ok, missing := readBounded(dir, f)
+		out = append(out, fileSample{path: f, content: content, readable: ok, missing: missing})
 	}
 	return out
 }
 
-// readBounded returns the content of the regular file rel under dir. It reports false when the file is missing, is
-// not a regular file, or is larger than maxSnapshotBytes. Opening through os.Root keeps symbolic links from leaving
-// the repository.
-func readBounded(dir *os.Root, rel string) (string, bool) {
+// readBounded returns the content of the regular file rel under dir. It reports missing=true when rel does not exist
+// yet, and readable=false when the file is missing, is not a regular file, or is larger than maxSnapshotBytes.
+// Opening through os.Root keeps symbolic links from leaving the repository.
+func readBounded(dir *os.Root, rel string) (content string, readable, missing bool) {
 	f, err := dir.Open(filepath.FromSlash(rel))
 	if err != nil {
-		return "", false
+		return "", false, errors.Is(err, fs.ErrNotExist)
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxSnapshotBytes {
-		return "", false
+		return "", false, false
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxSnapshotBytes+1))
 	if err != nil || len(data) > maxSnapshotBytes {
-		return "", false
+		return "", false, false
 	}
-	return string(data), true
+	return string(data), true, false
 }

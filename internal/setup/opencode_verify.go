@@ -137,7 +137,7 @@ func opencodeMajor(ctx context.Context, env Env, dir, bin string) (int, string) 
 	if err != nil || res.ExitCode != 0 {
 		return 0, ""
 	}
-	ver := strings.TrimSpace(res.Stdout)
+	ver := strings.TrimSpace(stripANSI(res.Stdout))
 	match := versionPattern.FindStringSubmatch(ver)
 	if match == nil {
 		return 0, ver
@@ -169,7 +169,7 @@ func verifyOpencodeReaders(ctx context.Context, env Env, dir string, bins []stri
 		label := strings.TrimSpace("opencode " + ver)
 		if res.ExitCode != 0 {
 			return fmt.Errorf("%s at %s cannot read the opencode config (%s); upgrade or remove that opencode and run %s setup again",
-				label, bin, firstLines(res.Stdout+res.Stderr, 2), brand.BinaryName)
+				label, bin, firstLines(res.Stdout+"\n"+res.Stderr, 2), brand.BinaryName)
 		}
 		found, err := opencodeListsServer(res)
 		if err != nil {
@@ -202,7 +202,7 @@ func opencodeListsServer(res CommandResult) (bool, error) {
 		}
 		return false
 	}
-	out := strings.TrimSpace(res.Stdout)
+	out := strings.TrimSpace(stripANSI(res.Stdout))
 	if strings.HasPrefix(out, "[") {
 		var sources []struct {
 			Info mcpHolder `json:"info"`
@@ -224,8 +224,9 @@ func opencodeListsServer(res CommandResult) (bool, error) {
 	return has(cfg), nil
 }
 
-// firstLines returns the first n non-empty lines of s, joined with "; ".
+// firstLines returns the first n non-empty lines of s with ANSI escape sequences removed, joined with "; ".
 func firstLines(s string, n int) string {
+	s = stripANSI(s)
 	var lines []string
 	for line := range strings.SplitSeq(s, "\n") {
 		line = strings.TrimSpace(line)

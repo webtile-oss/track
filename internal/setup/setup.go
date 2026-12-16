@@ -83,11 +83,12 @@ type CommandResult struct {
 	ExitCode int
 }
 
-// describe returns an error naming reason with the command's own diagnostic text (stderr preferred).
+// describe returns an error naming reason with the command's own diagnostic text (stderr preferred),
+// with ANSI terminal escape sequences removed.
 func (r CommandResult) describe(reason string) error {
-	text := strings.TrimSpace(r.Stderr)
+	text := strings.TrimSpace(stripANSI(r.Stderr))
 	if text == "" {
-		text = strings.TrimSpace(r.Stdout)
+		text = strings.TrimSpace(stripANSI(r.Stdout))
 	}
 	if text == "" {
 		return errors.New(reason)
@@ -999,7 +1000,7 @@ func (r setupRun) commandStep(tool setupTool, bin, verb string, args []string) s
 			if err != nil {
 				return err
 			}
-			output := res.Stdout + res.Stderr
+			output := stripANSI(res.Stdout + res.Stderr)
 			if verb == "add" && tool.addedText != "" && strings.Contains(output, tool.addedText) {
 				return errAlreadyAdded
 			}

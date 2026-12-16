@@ -218,6 +218,18 @@ const (
 	opencodeMinMinor = 3
 )
 
+// ansiEscapePattern matches ANSI terminal escape sequences (CSI color/cursor codes, OSC
+// hyperlink/title sequences, and short ESC sequences) so relayed CLI output stays plain text.
+var ansiEscapePattern = regexp.MustCompile(`\x1b(?:\[[0-9:;<=>?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]+[@-~]|[@-Z\\^_])`)
+
+// stripANSI removes ANSI terminal escape sequences from s.
+func stripANSI(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	return ansiEscapePattern.ReplaceAllString(s, "")
+}
+
 // versionPattern extracts the first MAJOR.MINOR pair from a version string.
 var versionPattern = regexp.MustCompile(`(\d+)\.(\d+)`)
 
@@ -230,7 +242,7 @@ func opencodeGate(ctx context.Context, env Env, dir, bin string) (string, error)
 	if res.ExitCode != 0 {
 		return "", res.describe("opencode --version failed")
 	}
-	ver := strings.TrimSpace(res.Stdout)
+	ver := strings.TrimSpace(stripANSI(res.Stdout))
 	match := versionPattern.FindStringSubmatch(ver)
 	if match == nil {
 		return fmt.Sprintf("could not read the opencode version from %q", ver), nil

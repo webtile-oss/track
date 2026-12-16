@@ -191,3 +191,58 @@ func TestSetupWiresClaudePostToolUseFailureForBashAndUndoRemovesIt(t *testing.T)
 		t.Fatalf("after undo PostToolUseFailure groups = %v, want only the user's group", got)
 	}
 }
+
+func TestStripANSIAndRelayedCLIOutput(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "plain text unchanged", in: "Error: config invalid", want: "Error: config invalid"},
+		{name: "SGR colors and bold", in: "\x1b[91m\x1b[1mError: \x1b[0mConfig file is invalid", want: "Error: Config file is invalid"},
+		{name: "24-bit color and colon subparams", in: "\x1b[38;2;255;0;0mred\x1b[0m \x1b[38:2:0:255:0mgreen\x1b[0m", want: "red green"},
+		{name: "OSC hyperlink with BEL and ST", in: "\x1b]8;;https://example.com\x07docs\x1b]8;;\x07 and \x1b]0;title\x1b\\body", want: "docs and body"},
+		{name: "short ESC charset sequence", in: "\x1b(Bplain\x1bM", want: "plain"},
+		{name: "literal brackets without ESC kept", in: "see [91m] and [mcp]", want: "see [91m] and [mcp]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := stripANSI(tt.in); got != tt.want {
+				t.Fatalf("stripANSI(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+
+	err := CommandResult{Stderr: "\x1b[91m\x1b[1mError: \x1b[0mConfig file is invalid\n"}.describe("opencode exited with status 1")
+	if err == nil || err.Error() != "opencode exited with status 1: Error: Config file is invalid" {
+		t.Fatalf("describe() = %v, want ANSI stripped", err)
+	}
+	err = CommandResult{Stderr: "\x1b[0m   \n", Stdout: "\x1b[31mfallback\x1b[0m\n"}.describe("reason")
+	if err == nil || err.Error() != "reason: fallback" {
+		t.Fatalf("describe() fallback stdout = %v, want ANSI stripped", err)
+	}
+	if got := firstLines("\x1b[91m\x1b[1mError: \x1b[0mConfig file is invalid\n\x1b[33mInvalid input mcp.servers.type\x1b[0m\nextra line\n", 2); got != "Error: Config file is invalid; Invalid input mcp.servers.type" {
+		t.Fatalf("firstLines() = %q", got)
+	}
+}
+
+func TestSetupStripsANSIFromRelayedOpencodeError(t *testing.T) {
+	t.Parallel()
+	ts := newTestSetup(t, "opencode")
+	ts.fake.opencodeRejects = func(string) string {
+		return "\x1b[91m\x1b[1mError: \x1b[0mConfig file is invalid\n\x1b[33mInvalid input\x1b[0m"
+	}
+
+	code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "opencode", Skill: SkillScopeOff})
+	if code != ExitFailure {
+		t.Fatalf("expected ExitFailure when active opencode rejects config, got %d (stdout=%q stderr=%q)", code, stdout, stderr)
+	}
+	if strings.Contains(stdout+stderr, "\x1b") {
+		t.Fatalf("relayed output still contains ANSI escape bytes:\nstdout=%q\nstderr=%q", stdout, stderr)
+	}
+	if !strings.Contains(stderr, "Error: Config file is invalid; Invalid input") {
+		t.Fatalf("stderr missing plain error text: %q", stderr)
+	}
+}

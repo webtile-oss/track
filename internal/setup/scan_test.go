@@ -150,7 +150,8 @@ func TestPiExposureRerunUpdatesAndPiAdapterShadowingReported(t *testing.T) {
 		t.Fatalf("expected idempotent no-op, cmds=%+v stdout:\n%s", ts.fake.cmds, stdout)
 	}
 
-	// Seed pi-mcp-adapter + competing memory plugin and verify scan surfaces both.
+	// Seed pi-mcp-adapter@7.0.1 + competing memory plugin. With exposure="direct" already set on
+	// 5.0+, CodeShadowedByPiMCPAdapter is suppressed while competing plugins remain reported.
 	writeTestFile(t, filepath.Join(ts.home, ".pi", "agent", "settings.json"), `{"packages":["npm:pi-mcp-adapter@7.0.1","npm:claude-mem@1.0.0"]}`)
 	scan, statuses := InspectHarnesses(ts.env)
 	var piSt HarnessStatus
@@ -166,19 +167,154 @@ func TestPiExposureRerunUpdatesAndPiAdapterShadowingReported(t *testing.T) {
 		}
 	}
 	if piScan := scan.Harness("pi"); piScan != nil {
+		if !piScan.PiMCPAdapterInstalled {
+			t.Fatalf("expected PiMCPAdapterInstalled=true in scan")
+		}
 		for _, f := range piScan.Findings {
 			if f.Code == harnesscan.CodeCompetingPlugin {
 				hasCompeting = true
 			}
 		}
 	}
-	if !hasAdapter || !hasCompeting {
-		t.Fatalf("expected adapter+competing findings (hasAdapter=%t hasCompeting=%t) in %+v", hasAdapter, hasCompeting, piSt.Findings)
+	if hasAdapter || !hasCompeting {
+		t.Fatalf("expected suppressed adapter warning on direct@7.0.1 + competing finding (hasAdapter=%t hasCompeting=%t) in %+v", hasAdapter, hasCompeting, piSt.Findings)
+	}
+
+	// Switching to codemode on 7.0.1 surfaces the accurate proxy-only pi-mcp-adapter note.
+	code, _, stderr = ts.runSetup(t, Options{Yes: true, Harness: "pi", PiExposure: "codemode", Skill: SkillScopeOff})
+	if code != ExitOK {
+		t.Fatalf("codemode switch exit = %d (stderr=%q)", code, stderr)
+	}
+	_, statuses = InspectHarnesses(ts.env)
+	hasAdapter = false
+	for _, st := range statuses {
+		if st.Name == "pi" {
+			for _, f := range st.Findings {
+				if f.Code == harnesscan.CodeShadowedByPiMCPAdapter {
+					hasAdapter = true
+				}
+			}
+		}
+	}
+	if !hasAdapter {
+		t.Fatalf("expected CodeShadowedByPiMCPAdapter on codemode@7.0.1")
 	}
 	_, stdout, _ = ts.runSetup(t, Options{Yes: true, Harness: "pi", Skill: SkillScopeOff})
 	if !strings.Contains(stdout, "pi-mcp-adapter") {
 		t.Fatalf("setup output missing pi-mcp-adapter note:\n%s", stdout)
 	}
+}
+
+func TestSetupPiOptionB1a(t *testing.T) {
+	t.Parallel()
+
+	t.Run("adapter present defaults to deferred without touching mcp-adapter.json and stays idempotent", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t, "pi")
+		writeTestFile(t, filepath.Join(ts.home, ".pi", "agent", "settings.json"), `{"packages":["npm:pi-mcp-adapter@7.0.1"]}`)
+
+		code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "pi", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("exit = %d (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+		}
+		if len(ts.fake.cmds) != 1 || !slices.Contains(ts.fake.cmds[0].args, "--exposure") || !slices.Contains(ts.fake.cmds[0].args, "deferred") {
+			t.Fatalf("cmds = %+v, want pi mcp add with --exposure deferred", ts.fake.cmds)
+		}
+		adapterPath := filepath.Join(ts.home, ".pi", "agent", "mcp-adapter.json")
+		if fileExists(adapterPath) {
+			t.Fatalf("setup must never create %s", adapterPath)
+		}
+
+		// Second run is a clean no-op with zero false adapter warning on 7.0.1.
+		ts.fake.cmds = nil
+		code, stdout, stderr = ts.runSetup(t, Options{Yes: true, Harness: "pi", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("rerun exit = %d (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+		}
+		if len(ts.fake.cmds) != 0 || !strings.Contains(stdout, "Pi (pi): already added, not touched") {
+			t.Fatalf("expected idempotent rerun, cmds=%+v stdout:\n%s", ts.fake.cmds, stdout)
+		}
+		if strings.Contains(stdout, "pi-mcp-adapter") {
+			t.Fatalf("unexpected false adapter warning after exposure=deferred on 7.0.1:\n%s", stdout)
+		}
+	})
+
+	t.Run("adapter absent omits exposure", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t, "pi")
+		code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "pi", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("exit = %d (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+		}
+		if len(ts.fake.cmds) != 1 || slices.Contains(ts.fake.cmds[0].args, "--exposure") {
+			t.Fatalf("cmds = %+v, want no --exposure when pi-mcp-adapter is absent", ts.fake.cmds)
+		}
+	})
+
+	t.Run("explicit --pi-exposure overrides adapter default and is preserved on rerun", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t, "pi")
+		writeTestFile(t, filepath.Join(ts.home, ".pi", "agent", "settings.json"), `{"packages":["npm:pi-mcp-adapter@7.0.1"]}`)
+
+		code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "pi", PiExposure: "direct", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("exit = %d (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+		}
+		if len(ts.fake.cmds) != 1 || !slices.Contains(ts.fake.cmds[0].args, "direct") {
+			t.Fatalf("cmds = %+v, want explicit --exposure direct", ts.fake.cmds)
+		}
+
+		// Plain rerun must preserve explicit direct choice.
+		ts.fake.cmds = nil
+		code, stdout, stderr = ts.runSetup(t, Options{Yes: true, Harness: "pi", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("rerun exit = %d (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+		}
+		if len(ts.fake.cmds) != 0 || !strings.Contains(stdout, "Pi (pi): already added, not touched") {
+			t.Fatalf("plain rerun overwrote explicit exposure: cmds=%+v stdout:\n%s", ts.fake.cmds, stdout)
+		}
+
+		// Explicit --pi-exposure codemode overrides cleanly.
+		code, stdout, stderr = ts.runSetup(t, Options{Yes: true, Harness: "pi", PiExposure: "codemode", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("override exit = %d (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+		}
+		if len(ts.fake.cmds) != 1 || !slices.Contains(ts.fake.cmds[0].args, "codemode") {
+			t.Fatalf("cmds = %+v, want explicit --exposure codemode", ts.fake.cmds)
+		}
+	})
+
+	t.Run("existing omitted exposure upgrades to deferred when adapter is present and undo preserves mcp-adapter.json", func(t *testing.T) {
+		t.Parallel()
+		ts := newTestSetup(t, "pi")
+		ts.fake.seed("pi", setupServerName, ts.exePath)
+		writeTestFile(t, filepath.Join(ts.home, ".pi", "agent", "settings.json"), `{"packages":["npm:pi-mcp-adapter@7.0.1"]}`)
+		adapterPath := filepath.Join(ts.home, ".pi", "agent", "mcp-adapter.json")
+		const userAdapter = `{"settings":{"toolPrefix":"server"},"mcpServers":{"other":{"command":"echo"}}}`
+		writeTestFile(t, adapterPath, userAdapter)
+
+		code, stdout, stderr := ts.runSetup(t, Options{Yes: true, Harness: "pi", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("upgrade exit = %d (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "setting Pi exposure to deferred for pi-mcp-adapter") || !strings.Contains(stdout, "Pi (pi): updated") {
+			t.Fatalf("stdout missing adapter upgrade detail:\n%s", stdout)
+		}
+		if len(ts.fake.cmds) != 1 || !slices.Contains(ts.fake.cmds[0].args, "deferred") {
+			t.Fatalf("cmds = %+v, want --exposure deferred", ts.fake.cmds)
+		}
+
+		code, stdout, stderr = ts.runSetup(t, Options{Yes: true, Undo: true, Harness: "pi", Skill: SkillScopeOff})
+		if code != ExitOK {
+			t.Fatalf("undo exit = %d (stderr=%q)\nstdout:\n%s", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "Pi (pi): removed") {
+			t.Fatalf("undo stdout missing removed:\n%s", stdout)
+		}
+		if got := readTestFile(t, adapterPath); got != userAdapter {
+			t.Fatalf("undo touched user mcp-adapter.json: got=%q want=%q", got, userAdapter)
+		}
+	})
 }
 
 func TestDarwinAbsolutePathPreservesSymlinksAndSkillUsesBareName(t *testing.T) {

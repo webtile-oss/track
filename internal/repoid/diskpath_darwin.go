@@ -46,7 +46,7 @@ func fileDiskPath(path string) (string, bool) {
 	// is the x/sys entry that passes a pointer through fcntl, so the buffer travels as a *Flock_t that is large enough
 	// for the path.
 	buf := new([pathBufLen]byte)
-	if err := unix.FcntlFlock(uintptr(fd), unix.F_GETPATH, (*unix.Flock_t)(unsafe.Pointer(buf))); err != nil {
+	if err := unix.FcntlFlock(uintptr(fd), unix.F_GETPATH, (*unix.Flock_t)(unsafe.Pointer(buf))); err != nil { //nolint:gosec // G103: F_GETPATH fills a MAXPATHLEN byte buffer passed through fcntl.
 		return "", false
 	}
 	for i, b := range buf {

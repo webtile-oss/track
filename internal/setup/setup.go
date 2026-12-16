@@ -689,6 +689,9 @@ const setupHooksQuestion = "Also wire silent hooks for the agents that support t
 
 // hooksApplicable reports whether any selected harness can receive silent hooks.
 func hooksApplicable(tools []setupTool) bool {
+	if harnessSelected(tools, "pi") {
+		return true
+	}
 	for _, h := range jsonHookHarnesses {
 		if harnessSelected(tools, h.name) {
 			return true

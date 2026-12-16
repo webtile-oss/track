@@ -176,11 +176,16 @@ func callTool(t *testing.T, session *mcp.ClientSession, name, arguments string) 
 	return result
 }
 
-// textOf returns the single text content item of result and checks that no structured content is set.
+// textOf returns the single text content item of result and checks that structured content is populated on
+// success and absent on errors.
 func textOf(t *testing.T, result *mcp.CallToolResult) string {
 	t.Helper()
-	if result.StructuredContent != nil {
-		t.Errorf("StructuredContent = %v, want nil", result.StructuredContent)
+	if result.IsError {
+		if result.StructuredContent != nil {
+			t.Errorf("error StructuredContent = %v, want nil", result.StructuredContent)
+		}
+	} else if result.StructuredContent == nil {
+		t.Errorf("success StructuredContent = nil, want populated object")
 	}
 	if len(result.Content) != 1 {
 		t.Fatalf("len(Content) = %d, want 1", len(result.Content))

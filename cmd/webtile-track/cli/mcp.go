@@ -6,13 +6,16 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/webtile-oss/track/internal/config"
+	"github.com/webtile-oss/track/internal/daemon"
 	"github.com/webtile-oss/track/internal/mcpserver"
 	"github.com/webtile-oss/track/internal/model"
 	"github.com/webtile-oss/track/internal/selfupdate"
+	"github.com/webtile-oss/track/internal/terr"
 	"github.com/webtile-oss/track/internal/version"
 )
 
@@ -42,7 +45,13 @@ func executeMCP(ctx context.Context, args []string, e runEnv) int {
 	if err != nil {
 		return reportError(e.stderr, err)
 	}
-	backend, closeBackend, err := connectMCPBackend(ctx, cf.resolve(fs, e.getenv), cfg, e)
+	s := cf.resolve(fs, e.getenv)
+	if !s.standalone && s.socketExplicit {
+		if err := daemon.CheckSocketPath(s.socket); err != nil {
+			return usageError(e.stderr, err)
+		}
+	}
+	backend, closeBackend, err := connectMCPBackend(ctx, s, cfg, e)
 	if err != nil {
 		if ctx.Err() != nil {
 			return exitOK
@@ -55,11 +64,15 @@ func executeMCP(ctx context.Context, args []string, e runEnv) int {
 	return serveMCP(ctx, defaultWorkspaceBackend{Backend: backend, workspace: workspace}, notifier, logger, e)
 }
 
-// connectMCPBackend connects an MCP session. --standalone uses the in-process engine. Otherwise the shared daemon is started
-// or joined now, behind a reconnectingBackend, and a keepalive probes it until the returned close function runs.
+// connectMCPBackend configures an MCP session lazily: neither initialize nor tools/list opens a local store or
+// spawns the shared daemon. The first tool call opens the standalone engine or starts/joins the daemon; once
+// connected, a keepalive probes the daemon until the returned close function runs.
 func connectMCPBackend(ctx context.Context, s connectSettings, cfg config.Config, e runEnv) (model.Backend, func() error, error) {
 	if s.standalone {
-		return connectBackend(ctx, s, cfg, e)
+		lb := newLazyBackend(func(callCtx context.Context) (model.Backend, func() error, error) {
+			return connectBackend(callCtx, s, cfg, e)
+		})
+		return lb, lb.Close, nil
 	}
 	logger := newLogger(e.stderr, cfg.LogLevel)
 	s, err := s.withConfig(cfg, e.getenv)
@@ -67,15 +80,139 @@ func connectMCPBackend(ctx context.Context, s connectSettings, cfg config.Config
 		return nil, nil, err
 	}
 	rb := newReconnectingBackend(s.connector(logger), logger)
-	if _, err := rb.current(ctx); err != nil {
-		return nil, nil, err
-	}
 	keepCtx, stopKeepAlive := context.WithCancel(ctx)
 	go keepDaemonAlive(keepCtx, rb, keepAliveInterval(cfg.DaemonIdleTimeout))
 	return rb, func() error {
 		stopKeepAlive()
 		return rb.Close()
 	}, nil
+}
+
+// lazyBackend defers opening a standalone backend until the first tool call so initialize and tools/list never
+// touch disk or spawn a background process.
+type lazyBackend struct {
+	mu      sync.Mutex
+	connect func(context.Context) (model.Backend, func() error, error)
+	backend model.Backend
+	closeFn func() error
+	closed  bool
+}
+
+var _ model.Backend = (*lazyBackend)(nil)
+
+func newLazyBackend(connect func(context.Context) (model.Backend, func() error, error)) *lazyBackend {
+	return &lazyBackend{connect: connect}
+}
+
+func (l *lazyBackend) resolve(ctx context.Context) (model.Backend, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil, terr.New(terr.CodeDaemonUnavailable, "backend closed")
+	}
+	if l.backend != nil {
+		return l.backend, nil
+	}
+	b, closeFn, err := l.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	l.backend = b
+	l.closeFn = closeFn
+	return b, nil
+}
+
+func (l *lazyBackend) Close() error {
+	l.mu.Lock()
+	l.closed = true
+	closeFn := l.closeFn
+	l.backend = nil
+	l.closeFn = nil
+	l.mu.Unlock()
+	if closeFn != nil {
+		return closeFn()
+	}
+	return nil
+}
+
+func (l *lazyBackend) Lookup(ctx context.Context, req model.LookupRequest) (*model.LookupResponse, error) {
+	b, err := l.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return b.Lookup(ctx, req)
+}
+
+func (l *lazyBackend) Record(ctx context.Context, req model.RecordRequest) (*model.RecordResponse, error) {
+	b, err := l.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return b.Record(ctx, req)
+}
+
+func (l *lazyBackend) Feedback(ctx context.Context, req model.FeedbackRequest) (*model.FeedbackResponse, error) {
+	b, err := l.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return b.Feedback(ctx, req)
+}
+
+func (l *lazyBackend) Inspect(ctx context.Context, req model.InspectRequest) (*model.InspectResponse, error) {
+	b, err := l.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return b.Inspect(ctx, req)
+}
+
+func (l *lazyBackend) Precheck(ctx context.Context, req model.PrecheckRequest) (*model.PrecheckResponse, error) {
+	b, err := l.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return b.Precheck(ctx, req)
+}
+
+func (l *lazyBackend) HandleHookEvent(ctx context.Context, req model.HookEventRequest) (*model.HookEventResponse, error) {
+	b, err := l.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return b.HandleHookEvent(ctx, req)
+}
+
+func (l *lazyBackend) Mine(ctx context.Context, req model.MineRequest) (*model.MineResponse, error) {
+	b, err := l.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return b.Mine(ctx, req)
+}
+
+func (l *lazyBackend) Export(ctx context.Context, req model.ExportRequest) (*model.ExportResponse, error) {
+	b, err := l.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return b.Export(ctx, req)
+}
+
+func (l *lazyBackend) Import(ctx context.Context, req model.ImportRequest) (*model.ImportResponse, error) {
+	b, err := l.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return b.Import(ctx, req)
+}
+
+func (l *lazyBackend) Status(ctx context.Context, req model.StatusRequest) (*model.StatusResponse, error) {
+	b, err := l.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return b.Status(ctx, req)
 }
 
 // defaultWorkspaceBackend supplies a workspace to every request that names none. The daemon resolves an empty workspace

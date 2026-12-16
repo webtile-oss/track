@@ -174,7 +174,7 @@ func toolHandler(tool string, run toolFunc, logger *slog.Logger, notice *session
 	}
 }
 
-// invoke runs one toolFunc with panic recovery, error mapping, and unescaped minified JSON encoding.
+// invoke runs one toolFunc with panic recovery, error mapping, and minified JSON encoding.
 func invoke(ctx context.Context, logger *slog.Logger, tool string, run toolFunc, arguments json.RawMessage) (result *mcp.CallToolResult) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -192,7 +192,13 @@ func invoke(ctx context.Context, logger *slog.Logger, tool string, run toolFunc,
 		logger.ErrorContext(ctx, "mcp tool failed to marshal result", "tool", tool, "err", err)
 		return failure(terr.CodeInternal, internalMessage)
 	}
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(body)}}}
+	res := &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(body)}},
+	}
+	if len(body) > 0 && body[0] == '{' {
+		res.StructuredContent = envelope
+	}
+	return res
 }
 
 // toolError maps err to a wire code and a client-safe message. Typed terr errors keep their code and

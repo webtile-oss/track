@@ -270,3 +270,67 @@ func TestToolResponseEscapesAngleBracketsInJSONText(t *testing.T) {
 		t.Fatalf("MCP JSON text missing escaped closing tag: %s", text.Text)
 	}
 }
+
+func TestDefaultInstructionsFrontLoadAllTools(t *testing.T) {
+	t.Parallel()
+	prefix := DefaultInstructions
+	if len(prefix) > 220 {
+		prefix = prefix[:220]
+	}
+	for _, want := range []string{"Webtile Track", "lookup", "precheck", "record", "feedback", "inspect"} {
+		if !strings.Contains(prefix, want) {
+			t.Errorf("first 220 chars of DefaultInstructions missing %q: %q", want, prefix)
+		}
+	}
+}
+
+func TestToolResponsesPopulateStructuredContent(t *testing.T) {
+	t.Parallel()
+	session := connect(t, newTestServer(okBackend()))
+	cases := []struct {
+		tool string
+		args string
+	}{
+		{toolLookup, `{"query":"nil map"}`},
+		{toolPrecheck, `{"files":["app.go"]}`},
+		{toolRecord, `{"title":"Nil map write","root_cause":"map was nil"}`},
+		{toolFeedback, `{"card_id":"pat_1","result":"worked"}`},
+		{toolInspect, `{"mode":"stats"}`},
+	}
+	for _, tc := range cases {
+		res := callTool(t, session, tc.tool, tc.args)
+		if res.IsError {
+			t.Fatalf("%s returned error: %+v", tc.tool, res.Content)
+		}
+		if res.StructuredContent == nil {
+			t.Fatalf("%s StructuredContent is nil", tc.tool)
+		}
+		rawStructured, err := json.Marshal(res.StructuredContent)
+		if err != nil {
+			t.Fatalf("%s marshal StructuredContent: %v", tc.tool, err)
+		}
+		var gotMap map[string]any
+		if err := json.Unmarshal(rawStructured, &gotMap); err != nil {
+			t.Fatalf("%s unmarshal StructuredContent: %v", tc.tool, err)
+		}
+		text, ok := res.Content[0].(*mcp.TextContent)
+		if !ok {
+			t.Fatalf("%s Content[0] is %T, want *mcp.TextContent", tc.tool, res.Content[0])
+		}
+		var textMap map[string]any
+		if err := json.Unmarshal([]byte(text.Text), &textMap); err != nil {
+			t.Fatalf("%s Content[0] invalid JSON: %v", tc.tool, err)
+		}
+		if !reflect.DeepEqual(gotMap, textMap) {
+			t.Errorf("%s StructuredContent mismatch:\ngot:  %#v\nwant: %#v", tc.tool, gotMap, textMap)
+		}
+	}
+	// Errors must not populate StructuredContent.
+	bad := callTool(t, session, toolFeedback, `{"card_id":"pat_1","result":"bogus"}`)
+	if !bad.IsError {
+		t.Fatal("expected error for invalid feedback result")
+	}
+	if bad.StructuredContent != nil {
+		t.Errorf("error StructuredContent = %#v, want nil", bad.StructuredContent)
+	}
+}

@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/webtile-oss/track/internal/brand"
+	"github.com/webtile-oss/track/internal/daemon"
 	"github.com/webtile-oss/track/internal/model"
 )
 
@@ -208,14 +211,22 @@ func TestMCPSessionReconnectsAfterDaemonIdleShutdown(t *testing.T) {
 	stop()
 }
 
-// TestMCPKeepAliveKeepsQuietSessionAlive checks the keepalive: a session that sends nothing for longer than the daemon's
-// idle timeout keeps its daemon running, so the daemon is not started again.
+// TestMCPKeepAliveKeepsQuietSessionAlive checks the keepalive: once a session has lazily connected its daemon,
+// sending nothing for longer than the daemon's idle timeout keeps the daemon running so it is not started again.
 func TestMCPKeepAliveKeepsQuietSessionAlive(t *testing.T) {
 	isolateUserDirs(t)
 	t.Setenv(brand.EnvVar("DAEMON_IDLE"), "1s")
 	sock := filepath.Join(socketDir(t), "s.sock")
 	spawns, exits := spawnIdleDaemons(t, "1s")
 	session, stop := startMCP(t, []string{"--socket", sock})
+
+	// First call triggers the lazy daemon connection.
+	if res := callMCPTool(t, session, "inspect", `{"mode":"stats"}`); res.IsError {
+		t.Fatalf("initial call failed: %s", toolText(res))
+	}
+	if n := spawns.Load(); n != 1 {
+		t.Fatalf("spawns after initial call = %d, want 1", n)
+	}
 
 	select {
 	case <-exits:
@@ -229,4 +240,45 @@ func TestMCPKeepAliveKeepsQuietSessionAlive(t *testing.T) {
 		t.Fatalf("spawns = %d, want the one daemon the session started", n)
 	}
 	stop()
+}
+
+// TestMCPLazyStartupDoesNotSpawnDaemonOnInitializeOrListTools verifies that initialize and tools/list never spawn
+// the shared daemon; the daemon starts only on the first tools/call.
+func TestMCPLazyStartupDoesNotSpawnDaemonOnInitializeOrListTools(t *testing.T) {
+	isolateUserDirs(t)
+	t.Setenv(brand.EnvVar("DAEMON_IDLE"), "1s")
+	sock := filepath.Join(socketDir(t), "lazy.sock")
+	spawns, _ := spawnIdleDaemons(t, "5s")
+	session, stop := startMCP(t, []string{"--socket", sock})
+
+	if _, err := session.ListTools(t.Context(), nil); err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	// Let at least one keepalive tick pass to ensure it does not start a daemon before the first tool call.
+	time.Sleep(400 * time.Millisecond)
+	if n := spawns.Load(); n != 0 {
+		t.Fatalf("spawns after initialize + tools/list = %d, want 0", n)
+	}
+
+	if res := callMCPTool(t, session, "inspect", `{"mode":"stats"}`); res.IsError {
+		t.Fatalf("first tool call failed: %s", toolText(res))
+	}
+	if n := spawns.Load(); n != 1 {
+		t.Fatalf("spawns after first tool call = %d, want 1", n)
+	}
+	if code := stop(); code != exitOK {
+		t.Fatalf("mcp exit = %d, want %d", code, exitOK)
+	}
+}
+
+// TestMCPRejectsOversizedExplicitSocket checks that an explicit --socket over the OS sun_path limit exits 2.
+func TestMCPRejectsOversizedExplicitSocket(t *testing.T) {
+	isolateUserDirs(t)
+	oversized := "/" + strings.Repeat("a", daemon.MaxSocketPath(runtime.GOOS)+10) + ".sock"
+	var stderr syncBuffer
+	env := runEnv{stdin: strings.NewReader(""), stdout: io.Discard, stderr: &stderr, getenv: os.Getenv, deps: Deps{}}
+	code := executeMCP(t.Context(), []string{"--socket", oversized}, env)
+	if code != exitUsage {
+		t.Fatalf("executeMCP oversized --socket exit = %d, want %d; stderr: %s", code, exitUsage, stderr.String())
+	}
 }

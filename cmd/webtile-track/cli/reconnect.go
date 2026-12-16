@@ -64,6 +64,13 @@ func (r *reconnectingBackend) reconnect(ctx context.Context, failed *daemon.Clie
 	return client, nil
 }
 
+// hasClient reports whether a daemon client has already been established for this session.
+func (r *reconnectingBackend) hasClient() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.client != nil
+}
+
 // ping probes the connected daemon's health without starting one. A failed probe changes nothing: the next request
 // reconnects.
 func (r *reconnectingBackend) ping(ctx context.Context) error {
@@ -197,6 +204,9 @@ func keepDaemonAlive(ctx context.Context, r *reconnectingBackend, interval time.
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if !r.hasClient() {
+				continue
+			}
 			probeCtx, cancel := context.WithTimeout(ctx, daemonProbeTimeout)
 			err := r.ping(probeCtx)
 			cancel()

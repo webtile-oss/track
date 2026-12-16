@@ -219,6 +219,9 @@ func New(opts Options) (*Server, error) {
 	}
 
 	if unixPath != "" {
+		if err := CheckSocketPath(unixPath); err != nil {
+			return nil, &ConfigError{Message: "daemon: " + err.Error()}
+		}
 		if err := ensurePrivateDir(filepath.Dir(unixPath)); err != nil {
 			return nil, err
 		}

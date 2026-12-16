@@ -54,8 +54,8 @@ const (
 	responseWriteTimeout = 30 * time.Second
 	bodyReadTimeout      = 30 * time.Second
 	maxFieldNameBytes    = 64
-	// maxBodyBytes caps every JSON and MCP POST body at 2 MiB.
-	maxBodyBytes int64 = 2 << 20
+	// maxBodyBytes caps every JSON and MCP POST body at 8 MiB so legitimate large build/test logs are accepted.
+	maxBodyBytes int64 = 8 << 20
 )
 
 // fieldNamePattern matches safe JSON field names that may be echoed in INVALID_REQUEST errors.

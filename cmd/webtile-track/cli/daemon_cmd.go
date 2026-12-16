@@ -27,6 +27,11 @@ func runStop(ctx context.Context, args []string, e runEnv) int {
 	if err != nil {
 		return reportError(e.stderr, err)
 	}
+	if s.socketExplicit {
+		if err := daemon.CheckSocketPath(s.socket); err != nil {
+			return usageError(e.stderr, err)
+		}
+	}
 	client, _, endpoint, err := probeDaemon(ctx, s)
 	if errors.Is(err, daemon.ErrDaemonUnreachable) {
 		_, _ = fmt.Fprintf(e.stdout, "%s daemon is not running\n", brand.BinaryName)

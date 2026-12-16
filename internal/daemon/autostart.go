@@ -90,6 +90,11 @@ type Endpoint struct {
 // peers wait for it to become healthy.
 func EnsureRunning(ctx context.Context, opts EnsureOptions) (Endpoint, error) {
 	opts = opts.withDefaults()
+	if opts.SocketPath != "" {
+		if err := CheckSocketPath(opts.SocketPath); err != nil {
+			return Endpoint{}, fmt.Errorf("daemon: %w", err)
+		}
+	}
 	loopback, err := IsLoopback(opts.ListenAddr)
 	if err != nil {
 		return Endpoint{}, err
@@ -384,12 +389,27 @@ func startDetached(ctx context.Context, exe string, args []string, env []string,
 }
 
 // daemonCommand builds the detached daemon command. Its environment is the caller's environment with every
-// WEBTILE_* variable except the preserved WEBTILE_TRACK_* settings removed, and the explicit env overrides appended.
+// WEBTILE_* variable except the preserved WEBTILE_TRACK_* settings removed, Pi's ephemeral per-session bwrap
+// temp variables scrubbed and redirected to a persistent cache tmp directory when active, and explicit env
+// overrides appended.
 func daemonCommand(exe string, args, env []string, dir string) *exec.Cmd {
 	cmd := exec.Command(exe, args...) //nolint:gosec,noctx // G204: exe and args are constructed by EnsureRunning; the detached daemon intentionally outlives the caller's context.
 	cmd.Dir = dir
-	cmd.Env = daemonEnv(os.Environ(), env)
+	cmd.Env = daemonEnvWithTemp(os.Environ(), env, daemonTempDir())
 	return cmd
+}
+
+// daemonTempDir returns a persistent private temp directory under the user cache dir for daemons launched from
+// ephemeral session sandboxes (such as Pi's bwrap session temp mount).
+func daemonTempDir() string {
+	dir, err := cacheFile("tmp")
+	if err != nil {
+		return ""
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return ""
+	}
+	return dir
 }
 
 // daemonPreservedSuffixes names the WEBTILE_TRACK_* settings an auto-started daemon inherits, so its stores, log level,
@@ -402,17 +422,53 @@ var daemonPreservedSuffixes = []string{
 // daemonEnv returns inherited minus every WEBTILE_* entry that is not a preserved setting, minus any inherited entry an
 // override replaces, followed by overrides. Unrelated brand settings and secrets never reach an auto-started daemon.
 func daemonEnv(inherited, overrides []string) []string {
+	return daemonEnvWithTemp(inherited, overrides, "")
+}
+
+// daemonEnvWithTemp builds the spawned daemon environment like daemonEnv and additionally isolates TMPDIR/GOTMPDIR
+// away from Pi's ephemeral per-session bwrap mount whenever PI_DISK_TMP_ACTIVE=1 or PI_SESSION_TMP_ROOT is set.
+func daemonEnvWithTemp(inherited, overrides []string, cacheTmp string) []string {
+	piSandboxed := false
+	for _, kv := range inherited {
+		name, val, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if (name == "PI_DISK_TMP_ACTIVE" && strings.TrimSpace(val) == "1") ||
+			(name == "PI_SESSION_TMP_ROOT" && strings.TrimSpace(val) != "") {
+			piSandboxed = true
+			break
+		}
+	}
 	prefix := brand.ScrubEnvPrefix()
-	env := make([]string, 0, len(inherited)+len(overrides))
+	env := make([]string, 0, len(inherited)+len(overrides)+2)
 	for _, kv := range inherited {
 		name, _, _ := strings.Cut(kv, "=")
 		if len(kv) >= len(prefix) && strings.EqualFold(kv[:len(prefix)], prefix) && !preservedDaemonVariable(name) {
 			continue
 		}
+		if piSandboxed {
+			switch name {
+			case "PI_DISK_TMP_ACTIVE", "PI_SESSION_TMP_ROOT", "PI_TEMP_BASE", "PI_SUBAGENTS_TEMP_ROOT":
+				continue
+			case "TMPDIR", "GOTMPDIR":
+				if cacheTmp != "" {
+					continue
+				}
+			}
+		}
 		if slices.ContainsFunc(overrides, func(o string) bool { return variableNamed(o, name) }) {
 			continue
 		}
 		env = append(env, kv)
+	}
+	if piSandboxed && cacheTmp != "" {
+		if !slices.ContainsFunc(overrides, func(o string) bool { return variableNamed(o, "TMPDIR") }) {
+			env = append(env, "TMPDIR="+cacheTmp)
+		}
+		if !slices.ContainsFunc(overrides, func(o string) bool { return variableNamed(o, "GOTMPDIR") }) {
+			env = append(env, "GOTMPDIR="+cacheTmp)
+		}
 	}
 	return append(env, overrides...)
 }

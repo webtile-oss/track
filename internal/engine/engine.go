@@ -333,21 +333,44 @@ func rewriteRootAlias(abs, root string, aliases []string) string {
 	return abs
 }
 
+// maxSignatureInputBytes caps error/pass output fed into secret scrubbing and signature extraction by keeping the
+// head and tail (32 KiB each), preventing regex stalls on multi-megabyte build logs while retaining both leading
+// headers and trailing exception lines.
+const maxSignatureInputBytes = 64 << 10
+
 // extractSignature scrubs secrets from output and derives its signature, using pass as the passing baseline
 // for pass/fail differencing. Blank output yields a signature with no fingerprints, so that empty text can
 // never match a card or collide with another empty record.
 func extractSignature(output, pass string, ident repoid.Identity, skipGoRaise bool) signature.Extracted {
-	scrubbed, _ := safety.ScrubText(output)
+	scrubbed, _ := safety.ScrubText(boundHeadTail(output, maxSignatureInputBytes))
 	if strings.TrimSpace(scrubbed) == "" {
 		return signature.Extracted{AlgoVersion: model.SignatureAlgoVersion}
 	}
 	return signature.Extract(signature.Input{
 		RawOutput:       scrubbed,
-		PassOutput:      pass,
+		PassOutput:      boundHeadTail(pass, maxSignatureInputBytes),
 		RepoRoot:        ident.Root,
 		RepoAliases:     ident.Aliases,
 		SkipGoRaiseSite: skipGoRaise,
 	})
+}
+
+// boundHeadTail returns s unchanged when it fits in limit bytes, otherwise keeps limit/2 bytes from the start and
+// limit/2 bytes from the end on UTF-8 rune boundaries.
+func boundHeadTail(s string, limit int) string {
+	if len(s) <= limit || limit <= 0 {
+		return s
+	}
+	half := limit / 2
+	headEnd := half
+	for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
+		headEnd--
+	}
+	tailStart := len(s) - half
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	return s[:headEnd] + "\n...\n" + s[tailStart:]
 }
 
 // truncateRunes returns s cut to at most n runes.

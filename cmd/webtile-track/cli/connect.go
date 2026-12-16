@@ -71,7 +71,7 @@ func (cf *connectFlags) resolve(fs *flag.FlagSet, getenv func(string) string) co
 
 	s := connectSettings{
 		standalone:     cf.standalone,
-		socket:         flagOrEnv(explicit["socket"], strings.TrimSpace(cf.socket), envSocket, daemon.DefaultSocketPath()),
+		socket:         flagOrEnv(explicit["socket"], strings.TrimSpace(cf.socket), envSocket, daemon.DefaultSocketPathWith(getenv)),
 		socketExplicit: explicit["socket"] || envSocket != "",
 		listen:         flagOrEnv(explicit["listen"], strings.TrimSpace(cf.listen), envListen, config.DefaultListenAddr),
 		listenExplicit: explicit["listen"] || envListen != "",
@@ -190,7 +190,13 @@ func openBackendMode(ctx context.Context, e runEnv, cf *connectFlags, fs *flag.F
 	if !ok {
 		return nil, nil, code
 	}
-	b, done, err := connectBackendMode(ctx, cf.resolve(fs, e.getenv), cfg, e, readOnly)
+	s := cf.resolve(fs, e.getenv)
+	if !s.standalone && s.socketExplicit {
+		if err := daemon.CheckSocketPath(s.socket); err != nil {
+			return nil, nil, usageError(e.stderr, err)
+		}
+	}
+	b, done, err := connectBackendMode(ctx, s, cfg, e, readOnly)
 	if err != nil {
 		return nil, nil, reportError(e.stderr, err)
 	}

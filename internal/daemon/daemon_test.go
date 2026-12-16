@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -68,22 +69,86 @@ func TestDefaultSocketPath(t *testing.T) {
 	runtimeDir := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
 	want := filepath.Join(runtimeDir, "webtile", "track", "daemon.sock")
-	if got := DefaultSocketPath(); got != want {
-		t.Errorf("DefaultSocketPath() with XDG_RUNTIME_DIR = %q, want %q", got, want)
+	if len(want) <= MaxSocketPath(runtime.GOOS) {
+		if got := DefaultSocketPath(); got != want {
+			t.Errorf("DefaultSocketPath() with XDG_RUNTIME_DIR = %q, want %q", got, want)
+		}
 	}
 
-	cacheDir := t.TempDir()
-	t.Setenv("XDG_RUNTIME_DIR", "")
-	t.Setenv("XDG_CACHE_HOME", cacheDir)
-	want = filepath.Join(cacheDir, "webtile", "track", "daemon.sock")
-	if got := DefaultSocketPath(); got != want {
-		t.Errorf("DefaultSocketPath() fallback = %q, want %q", got, want)
+	// Verify fallback order explicitly without depending on host /run/user/<uid>.
+	env := socketEnv{
+		goos:         "linux",
+		getenv:       func(string) string { return "" },
+		userCacheDir: func() (string, error) { return "/home/u/.cache", nil },
+		tempDir:      func() string { return "/tmp" },
+		uid:          1000,
+		privateDir:   func(dir string) bool { return dir == "/run/user/1000" },
 	}
+	if got := defaultSocketPath(env); got != "/run/user/1000/webtile/track/daemon.sock" {
+		t.Errorf("linux /run/user fallback = %q", got)
+	}
+	env.privateDir = func(string) bool { return false }
+	if got := defaultSocketPath(env); got != "/home/u/.cache/webtile/track/daemon.sock" {
+		t.Errorf("cache fallback = %q", got)
+	}
+	// Relative XDG_RUNTIME_DIR is ignored.
+	env.getenv = func(string) string { return "relative/runtime/dir" }
+	if got := defaultSocketPath(env); got != "/home/u/.cache/webtile/track/daemon.sock" {
+		t.Errorf("relative XDG_RUNTIME_DIR fallback = %q", got)
+	}
+	// Long Darwin cache path falls back to short hashed wtt-<hash> path <= 103 bytes.
+	darwinEnv := socketEnv{
+		goos:   "darwin",
+		getenv: func(string) string { return "" },
+		userCacheDir: func() (string, error) {
+			return "/Users/very-long-username/" + strings.Repeat("nested/", 12) + "Library/Caches", nil
+		},
+		tempDir:    func() string { return "/var/folders/ab/cdefghijklmnop/T" },
+		uid:        501,
+		privateDir: func(string) bool { return false },
+	}
+	short := defaultSocketPath(darwinEnv)
+	if len(short) == 0 || len(short) > maxSocketPathBSD || !strings.Contains(short, "wtt-") {
+		t.Errorf("darwin long fallback = %q (len=%d), want wtt-* <= %d", short, len(short), maxSocketPathBSD)
+	}
+	if err := checkSocketPathFor(strings.Repeat("a", 104), "darwin"); err == nil {
+		t.Error("expected 104-byte darwin socket path to fail CheckSocketPath")
+	}
+	if err := checkSocketPathFor(strings.Repeat("a", 108), "linux"); err == nil {
+		t.Error("expected 108-byte linux socket path to fail CheckSocketPath")
+	}
+}
 
-	// A relative XDG_RUNTIME_DIR must be ignored in favor of the user cache fallback.
-	t.Setenv("XDG_RUNTIME_DIR", "relative/runtime/dir")
-	if got := DefaultSocketPath(); got != want {
-		t.Errorf("DefaultSocketPath() with relative XDG_RUNTIME_DIR = %q, want %q", got, want)
+func TestDaemonEnvIsolatesPiSessionTempVars(t *testing.T) {
+	inherited := []string{
+		"PATH=/usr/bin:/bin",
+		"PI_DISK_TMP_ACTIVE=1",
+		"PI_SESSION_TMP_ROOT=/home/u/.local/state/pi/tmp/sessions/session.123",
+		"PI_TEMP_BASE=/home/u/.local/state/pi/tmp",
+		"PI_SUBAGENTS_TEMP_ROOT=/home/u/.local/state/pi/subagents",
+		"TMPDIR=/home/u/.local/state/pi/tmp/sessions/session.123/tmp",
+		"GOTMPDIR=/home/u/.local/state/pi/tmp/sessions/session.123/gotmp",
+		"WEBTILE_TRACK_DATA_DIR=/data",
+		"WEBTILE_OTHER_SECRET=dropme",
+	}
+	got := daemonEnvWithTemp(inherited, nil, "/cache/webtile/track/tmp")
+	for _, kv := range got {
+		if strings.HasPrefix(kv, "PI_DISK_TMP_ACTIVE=") ||
+			strings.HasPrefix(kv, "PI_SESSION_TMP_ROOT=") ||
+			strings.HasPrefix(kv, "PI_TEMP_BASE=") ||
+			strings.HasPrefix(kv, "PI_SUBAGENTS_TEMP_ROOT=") ||
+			strings.HasPrefix(kv, "WEBTILE_OTHER_SECRET=") {
+			t.Errorf("daemonEnvWithTemp leaked %q", kv)
+		}
+		if strings.Contains(kv, "session.123") {
+			t.Errorf("daemonEnvWithTemp kept Pi session temp path %q", kv)
+		}
+	}
+	if !slices.Contains(got, "TMPDIR=/cache/webtile/track/tmp") || !slices.Contains(got, "GOTMPDIR=/cache/webtile/track/tmp") {
+		t.Errorf("daemonEnvWithTemp did not redirect TMPDIR/GOTMPDIR to cache tmp: %v", got)
+	}
+	if !slices.Contains(got, "WEBTILE_TRACK_DATA_DIR=/data") {
+		t.Errorf("daemonEnvWithTemp dropped preserved WEBTILE_TRACK_DATA_DIR: %v", got)
 	}
 }
 

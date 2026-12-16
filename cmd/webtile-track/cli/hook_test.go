@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -564,5 +565,97 @@ func TestHookAgyTranscriptEnrichmentAndPreInvocation(t *testing.T) {
 	code, stdout, _ = runCLIWithStdin(t, preInvokePayload, standaloneDeps(preFake), "hook", "--standalone", "--harness", "agy", "--phase", "pre-invoke")
 	if code != exitOK || strings.TrimSpace(stdout) != "{}" {
 		t.Fatalf("second pre-invoke = (%d, %q), want (0, {})", code, stdout)
+	}
+}
+
+func TestHookStreamsLargePayloadsOver1MiBWithoutTruncation(t *testing.T) {
+	ws := t.TempDir()
+	fake := &fakeBackend{hookResp: &model.HookEventResponse{Action: "silent"}}
+	largePayload := hookStdin(t, map[string]any{
+		"hook_event_name": "PostToolUse",
+		"session_id":      "big-1",
+		"cwd":             ws,
+		"tool_name":       "Bash",
+		"tool_input":      map[string]any{"command": "go test ./..."},
+		"tool_response": map[string]any{
+			"stdout":       strings.Repeat("x", 1200*1024),
+			"stderr":       "ERR_LEDGER_DRIFT: sum=99 want 100",
+			"originalFile": strings.Repeat("y", 1200*1024),
+			"exit_code":    1,
+		},
+	})
+	code, _, stderr := runHookCLI(t, fake, largePayload, "--harness", "claude", "--phase", "post")
+	if code != exitOK {
+		t.Fatalf("large hook exit = %d, stderr = %q", code, stderr)
+	}
+	fake.locked(func() {
+		if len(fake.hookReqs) != 1 {
+			t.Fatalf("backend saw %d requests, want 1", len(fake.hookReqs))
+		}
+		req := fake.hookReqs[0]
+		if !req.HasExit || req.ExitCode != 1 || !strings.Contains(req.Output, "ERR_LEDGER_DRIFT: sum=99 want 100") {
+			t.Fatalf("large payload lost exit/stderr: hasExit=%v code=%d len(output)=%d", req.HasExit, req.ExitCode, len(req.Output))
+		}
+	})
+}
+
+func TestStageAgyPendingConcurrentCallsPreserveAllCardsAndEmitUserMarkdown(t *testing.T) {
+	rt := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", rt)
+	getenv := func(k string) string {
+		if k == "XDG_RUNTIME_DIR" {
+			return rt
+		}
+		return ""
+	}
+	const convID = "conv-concurrent"
+	errs := make(chan error, 6)
+	for _, id := range []string{"card_a", "card_b", "card_c", "card_d", "card_e", "card_f"} {
+		go func(name string) {
+			errs <- stageAgyPending(getenv, convID, framedMessage("title: "+name))
+		}(id)
+	}
+	for range 6 {
+		if err := <-errs; err != nil {
+			t.Fatalf("stageAgyPending concurrent error: %v", err)
+		}
+	}
+	preInvokePayload := hookStdin(t, map[string]any{
+		"conversationId": convID,
+		"hookEventName":  "PreInvocation",
+	})
+	code, stdout, stderr := runCLIWithStdin(t, preInvokePayload, standaloneDeps(&fakeBackend{}), "hook", "--standalone", "--harness", "agy", "--phase", "pre-invoke")
+	if code != exitOK {
+		t.Fatalf("pre-invoke exit = %d, stderr = %q", code, stderr)
+	}
+	var env agyPreInvocationEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("decode pre-invoke output: %v (%q)", err, stdout)
+	}
+	if len(env.InjectSteps) != 1 {
+		t.Fatalf("len(InjectSteps) = %d, want 1", len(env.InjectSteps))
+	}
+	sm := env.InjectSteps[0].SystemMessage
+	for _, name := range []string{"card_a", "card_b", "card_c", "card_d", "card_e", "card_f"} {
+		if !strings.Contains(sm.SystemMessage, name) {
+			t.Fatalf("drained systemMessage dropped %s:\n%s", name, sm.SystemMessage)
+		}
+	}
+	if sm.Metadata == nil || !strings.Contains(sm.Metadata.UserMarkdown, "webtile-track") || !strings.Contains(sm.Metadata.UserMarkdown, "card_a") {
+		t.Fatalf("PreInvocation missing metadata.user_markdown: %+v", sm.Metadata)
+	}
+}
+
+func TestExplicitOversizedSocketPathExitsUsage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket path length does not apply on Windows")
+	}
+	longSock := "/" + strings.Repeat("a", 120) + "/daemon.sock"
+	code, _, stderr := runCLI(t, Deps{}, "status", "--socket", longSock)
+	if code != exitUsage {
+		t.Fatalf("status --socket <too long> exit = %d, want %d (stderr=%q)", code, exitUsage, stderr)
+	}
+	if !strings.Contains(stderr, "longer than") {
+		t.Fatalf("stderr = %q, want OS limit diagnostic", stderr)
 	}
 }

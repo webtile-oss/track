@@ -3,8 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,9 +22,8 @@ import (
 	"github.com/webtile-oss/track/internal/safety"
 )
 
-// Hook limits: the stdin read cap, the additionalContext line cap, and the file cap per event.
+// Hook limits: the additionalContext line cap, the file cap per event, and Antigravity transcript caps.
 const (
-	hookMaxStdinBytes      = 1 << 20
 	hookMaxLines           = 20
 	hookMaxFiles           = 32
 	agyPendingTTL          = 5 * time.Minute
@@ -54,7 +51,14 @@ var agyCommandTools = []string{"run_command", "shell_exec"}
 var hookHarnesses = []string{"claude", "agy", "codex", "pi", "opencode", "generic"}
 
 // hookPathKeys are the input fields that name a file a tool reads or edits.
-var hookPathKeys = []string{"file_path", "filePath", "FilePath", "path", "Path", "file", "notebook_path", "target_file", "targetFile", "TargetFile", "AbsolutePath", "filename"}
+var hookPathKeys = []string{
+	"file_path", "filePath", "FilePath",
+	"path", "Path", "file",
+	"notebook_path", "notebookPath", "NotebookPath",
+	"target_file", "targetFile", "TargetFile",
+	"AbsolutePath", "absolute_path", "absolutePath",
+	"filename",
+}
 
 // hookPatchHeaders are the apply_patch lines that name the files a patch touches.
 var hookPatchHeaders = []string{"*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "}
@@ -64,26 +68,6 @@ var hookExitKeys = []string{"exit_code", "exitCode", "exit_status", "exitStatus"
 
 // hookCommandKeys are the fields that carry a shell command or apply_patch text.
 var hookCommandKeys = []string{"command", "Command", "CommandLine", "commandLine", "cmd", "input"}
-
-// agyPreToolOutput matches Antigravity PreToolUse hook stdout. Decision is always "allow" so
-// advisory memory hooks never block a tool call.
-type agyPreToolOutput struct {
-	Decision string `json:"decision"`
-	Reason   string `json:"reason,omitempty"`
-}
-
-// agyPreInvocationEnvelope matches Antigravity PreInvocation hook stdout.
-type agyPreInvocationEnvelope struct {
-	InjectSteps []agyInjectStep `json:"injectSteps"`
-}
-
-type agyInjectStep struct {
-	SystemMessage agySystemMessage `json:"systemMessage"`
-}
-
-type agySystemMessage struct {
-	SystemMessage string `json:"systemMessage"`
-}
 
 // hookOutputEnvelope matches the Claude Code and Codex hook output that carries additionalContext. It never sets a
 // decision field, so the hook cannot block a tool call.
@@ -151,14 +135,19 @@ func runHook(ctx context.Context, args []string, e runEnv) int {
 		return hookDiagnostic(e.stderr, fmt.Errorf("--phase must be pre, post, or pre-invoke, got %q", *phase))
 	}
 
-	raw, err := readHookInput(e.stdin)
+	rootObj, decoded, err := readHookPayloadObject(e.stdin)
 	if err != nil {
 		if harnessName == "agy" {
 			writeAgyEmptyFallback(e.stdout, phaseName)
 		}
 		return exitOK
 	}
-	payload, decoded, ok := decodeHookPayload(raw, harnessName)
+	var payload hookPayload
+	ok := false
+	if decoded {
+		payload = extractHookPayload(rootObj, harnessName)
+		ok = payload.hasSignal()
+	}
 	effectivePhase := phaseName
 	if effectivePhase == "" {
 		effectivePhase = payload.phase
@@ -171,11 +160,7 @@ func runHook(ctx context.Context, args []string, e runEnv) int {
 	if effectivePhase == "pre-invoke" {
 		if harnessName == "agy" {
 			if msg := drainAgyPending(e.getenv, payload.sessionID); msg != "" {
-				_ = writeCompactJSON(e.stdout, agyPreInvocationEnvelope{
-					InjectSteps: []agyInjectStep{{
-						SystemMessage: agySystemMessage{SystemMessage: msg},
-					}},
-				})
+				_ = writeAgyPreInvocation(e.stdout, msg)
 				return exitOK
 			}
 			_, _ = fmt.Fprintln(e.stdout, "{}")
@@ -266,35 +251,6 @@ func sendHookEvent(ctx context.Context, s connectSettings, cfg config.Config, e 
 func hookDiagnostic(stderr io.Writer, err error) int {
 	_, _ = fmt.Fprintf(stderr, "%s: hook: %v\n", brand.BinaryName, err)
 	return exitOK
-}
-
-// readHookInput reads at most hookMaxStdinBytes from r. A nil reader or a terminal yields no input, so the hook never
-// waits for a person.
-func readHookInput(r io.Reader) ([]byte, error) {
-	if r == nil {
-		return nil, nil
-	}
-	if f, ok := r.(*os.File); ok {
-		if info, err := f.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
-			return nil, nil
-		}
-	}
-	return io.ReadAll(io.LimitReader(r, hookMaxStdinBytes))
-}
-
-// decodeHookPayload decodes raw as one JSON object, distinguishing a valid JSON object (decoded=true) from
-// whether it has tool/file signal (hasSignal=true). PreInvocation payloads are valid objects without tool signal.
-func decodeHookPayload(raw []byte, harness string) (hookPayload, bool, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return hookPayload{}, false, false
-	}
-	root, ok := decodeObjectBytes(trimmed)
-	if !ok {
-		return hookPayload{}, false, false
-	}
-	p := extractHookPayload(root, harness)
-	return p, true, p.hasSignal()
 }
 
 // hasSignal reports whether the payload carries anything worth sending to the backend.
@@ -1002,96 +958,6 @@ func truncateAgyOutput(output string) string {
 		output = output[:half] + "\n...\n" + output[len(output)-half:]
 	}
 	return output
-}
-
-func agyPendingPath(getenv func(string) string, conversationID string) (string, bool) {
-	id := strings.TrimSpace(conversationID)
-	if id == "" {
-		return "", false
-	}
-	base := ""
-	if getenv != nil {
-		base = strings.TrimSpace(getenv("XDG_RUNTIME_DIR"))
-		if base == "" {
-			base = strings.TrimSpace(getenv("XDG_CACHE_HOME"))
-		}
-	}
-	if base == "" {
-		if dir, err := os.UserCacheDir(); err == nil {
-			base = dir
-		}
-	}
-	if base == "" {
-		return "", false
-	}
-	sum := sha256.Sum256([]byte(id))
-	name := hex.EncodeToString(sum[:16]) + ".txt"
-	return filepath.Join(base, "webtile", "track", "agy-pending", name), true
-}
-
-func stageAgyPending(getenv func(string) string, conversationID, msg string) error {
-	msg = strings.TrimSpace(msg)
-	if msg == "" {
-		return nil
-	}
-	path, ok := agyPendingPath(getenv, conversationID)
-	if !ok {
-		return nil
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	combined := msg
-	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && time.Since(info.ModTime()) <= agyPendingTTL {
-		if prevBytes, err := os.ReadFile(path); err == nil { //nolint:gosec // G304: path is under user runtime/cache dir.
-			prev := strings.TrimSpace(string(prevBytes))
-			if prev != "" && !strings.Contains(prev, msg) {
-				combined = prev + "\n" + msg
-			}
-		}
-	}
-	tmp, err := os.CreateTemp(dir, ".pending-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if _, err := tmp.WriteString(combined); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
-}
-
-func drainAgyPending(getenv func(string) string, conversationID string) string {
-	path, ok := agyPendingPath(getenv, conversationID)
-	if !ok {
-		return ""
-	}
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return ""
-	}
-	data, readErr := os.ReadFile(path) //nolint:gosec // G304: path is under user runtime/cache dir.
-	_ = os.Remove(path)
-	if readErr != nil || time.Since(info.ModTime()) > agyPendingTTL {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
 }
 
 // hookEventName returns the harness event name that matches phase.

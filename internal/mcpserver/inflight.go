@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // stdinDrainTimeout bounds how long ServeStdio waits after stdin EOF for in-flight requests to receive
@@ -183,6 +185,10 @@ type requestReader struct {
 	partial []byte          // input after the last newline, not yet a complete line
 	ready   []byte          // accepted lines, each followed by a newline, not yet returned to the SDK
 	readErr error           // error that ends the input, returned once ready is empty
+	// passthrough is set once a line outgrows mcp.DefaultMaxLineLength. From then on the input reaches the SDK
+	// unchanged, so the SDK reports the long line as it always did, and requestReader never buffers more than about
+	// one SDK frame.
+	passthrough bool
 }
 
 // Read implements io.Reader. On EOF it waits for pending responses before reporting the end of input.
@@ -196,8 +202,12 @@ func (r *requestReader) Read(p []byte) (int, error) {
 		if n == 0 && err == nil {
 			return 0, nil
 		}
-		if n > 0 {
-			r.partial = r.acceptLines(append(r.partial, p[:n]...))
+		switch {
+		case n > 0 && r.passthrough:
+			r.ready = append(r.ready, p[:n]...)
+		case n > 0:
+			scanned := len(r.partial)
+			r.partial = r.acceptLines(append(r.partial, p[:n]...), scanned)
 		}
 		if err != nil {
 			r.acceptLine(r.partial)
@@ -212,16 +222,28 @@ func (r *requestReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// acceptLines handles every complete line in buf and returns the bytes after the last newline.
-func (r *requestReader) acceptLines(buf []byte) []byte {
+// acceptLines handles every complete line in buf and returns the bytes after the last newline. buf[:scanned] is known
+// to hold no newline, so the search starts after it and a long line is scanned once, not on every read. A line longer
+// than mcp.DefaultMaxLineLength, complete or not, switches to passthrough: it and the rest of buf are queued unchanged.
+func (r *requestReader) acceptLines(buf []byte, scanned int) []byte {
 	start := 0
 	for {
-		rel := bytes.IndexByte(buf[start:], '\n')
+		rel := bytes.IndexByte(buf[scanned:], '\n')
 		if rel < 0 {
 			break
 		}
-		r.acceptLine(buf[start : start+rel])
-		start += rel + 1
+		end := scanned + rel
+		if end-start > mcp.DefaultMaxLineLength {
+			break
+		}
+		r.acceptLine(buf[start:end])
+		start = end + 1
+		scanned = start
+	}
+	if len(buf)-start > mcp.DefaultMaxLineLength {
+		r.passthrough = true
+		r.ready = append(r.ready, buf[start:]...)
+		return nil
 	}
 	return compactTail(buf, start)
 }

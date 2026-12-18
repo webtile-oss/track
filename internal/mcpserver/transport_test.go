@@ -408,12 +408,13 @@ func TestServeStdioRefusesBatchOnSessionsWithoutBatching(t *testing.T) {
 }
 
 // TestServeStdioRefusesBatchBeforeTheInitializeResult checks that a batch read before the server has written its
-// initialize result is refused, because the negotiated version is not known yet.
+// initialize result is refused, because the negotiated version is not known yet. The batch comes first in the input,
+// so it is always read before the result, even for a version that allows batches.
 func TestServeStdioRefusesBatchBeforeTheInitializeResult(t *testing.T) {
 	t.Parallel()
 
 	oldInitialize := strings.Replace(stdioInitialize, "2025-06-18", "2024-11-05", 1)
-	input := oldInitialize + stdioInitialized + validBatch + "\n" + `{"jsonrpc":"2.0","id":3,"method":"tools/list"}` + "\n"
+	input := validBatch + "\n" + oldInitialize + stdioInitialized + `{"jsonrpc":"2.0","id":3,"method":"tools/list"}` + "\n"
 	var out syncBuffer
 	if err := serveStdio(t.Context(), newTestServer(okBackend()), strings.NewReader(input), &out); err != nil {
 		t.Fatalf("serveStdio returned %v, want nil; output:\n%s", err, out.String())
@@ -474,5 +475,41 @@ func TestServeStdioPassesBatchOnSessionsWithBatching(t *testing.T) {
 				t.Fatalf("Invalid Request = %v, tools/list answered = %v; output:\n%s", rejected, answered, out)
 			}
 		})
+	}
+}
+
+// TestServeStdioLeavesOverlongLinesToTheSDK checks that a line longer than the SDK's frame limit reaches the SDK
+// unchanged, so the session ends with the SDK's own error as it did before the line filter, and the filter does not
+// buffer such a line in full.
+func TestServeStdioLeavesOverlongLinesToTheSDK(t *testing.T) {
+	t.Parallel()
+
+	long := `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"p":"` + strings.Repeat("x", mcp.DefaultMaxLineLength) + `"}}`
+	input := stdioInitialize + stdioInitialized + long + "\n" + `{"jsonrpc":"2.0","id":3,"method":"tools/list"}` + "\n"
+	var out syncBuffer
+	err := serveStdio(t.Context(), newTestServer(okBackend()), strings.NewReader(input), &out)
+	if err == nil {
+		t.Fatalf("serveStdio returned nil, want the SDK's error for a line over %d bytes", mcp.DefaultMaxLineLength)
+	}
+	if !strings.Contains(out.String(), `"id":1`) {
+		t.Fatalf("initialize was not answered; output:\n%s", out.String())
+	}
+}
+
+// TestRequestReaderPassesAnOverlongLineOnWithoutBufferingIt checks that requestReader hands a line that outgrows the
+// SDK's frame limit to the SDK while the line is still arriving, instead of holding the whole line in memory.
+func TestRequestReaderPassesAnOverlongLineOnWithoutBufferingIt(t *testing.T) {
+	t.Parallel()
+
+	input := strings.NewReader(strings.Repeat("x", 2*mcp.DefaultMaxLineLength))
+	pending := newPendingRequests()
+	reader := &requestReader{ctx: t.Context(), in: input, pending: pending, replies: &responseWriter{out: io.Discard, pending: pending}}
+	buf := make([]byte, 32<<10)
+	n, err := reader.Read(buf)
+	if err != nil || n == 0 || buf[0] != 'x' {
+		t.Fatalf("first Read = %d, %v; want the line's first bytes", n, err)
+	}
+	if consumed := 2*mcp.DefaultMaxLineLength - input.Len(); consumed > mcp.DefaultMaxLineLength+len(buf) {
+		t.Fatalf("requestReader consumed %d bytes before passing the line on, want at most %d", consumed, mcp.DefaultMaxLineLength+len(buf))
 	}
 }

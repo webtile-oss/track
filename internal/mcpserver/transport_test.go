@@ -281,6 +281,9 @@ func TestServeStdioAnswersInvalidRequestsWithoutEndingSession(t *testing.T) {
 		{"numeric method", `{"jsonrpc":"2.0","id":6,"method":5}`, "6"},
 		{"response with null id", `{"jsonrpc":"2.0","id":null,"result":{}}`, "null"},
 		{"response with string error", `{"jsonrpc":"2.0","id":9,"error":"x"}`, "9"},
+		{"other-case version key", `{"JSONRPC":"2.0","id":8,"method":"tools/list"}`, "8"},
+		{"other-case id key", `{"jsonrpc":"1.0","ID":5,"method":"tools/list"}`, "null"},
+		{"id beyond float64", `{"jsonrpc":"1.0","id":1e999,"method":"tools/list"}`, "null"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -310,6 +313,165 @@ func TestServeStdioAnswersInvalidRequestsWithoutEndingSession(t *testing.T) {
 			}
 			if !answeredTools {
 				t.Errorf("tools/list (id 3) after %s was not answered; output:\n%s", tc.line, out.String())
+			}
+		})
+	}
+}
+
+// initializedWriter records every frame and closes initialized once the initialize result (id 1) has been written.
+type initializedWriter struct {
+	out         syncBuffer
+	once        sync.Once
+	initialized chan struct{}
+}
+
+// Write records p and signals the initialize result.
+func (w *initializedWriter) Write(p []byte) (int, error) {
+	n, err := w.out.Write(p)
+	if bytes.Contains(p, []byte(`"id":1,"result"`)) {
+		w.once.Do(func() { close(w.initialized) })
+	}
+	return n, err
+}
+
+// serveAfterInitialize runs serveStdio for a session that negotiates version. It sends initialize, waits until the
+// initialize result has been written, then sends the initialized notification, line, and a tools/list request with
+// id 3, and ends the input. It returns the output and the error of serveStdio.
+func serveAfterInitialize(t *testing.T, version, line string) (string, error) {
+	t.Helper()
+
+	in, client := io.Pipe()
+	out := &initializedWriter{initialized: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- serveStdio(t.Context(), newTestServer(okBackend()), in, out) }()
+
+	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"` + version +
+		`","capabilities":{},"clientInfo":{"name":"batch-test","version":"0"}}}` + "\n"
+	if _, err := io.WriteString(client, initialize); err != nil {
+		t.Fatalf("write initialize: %v", err)
+	}
+	select {
+	case <-out.initialized:
+	case err := <-done:
+		t.Fatalf("serveStdio returned %v before the initialize result", err)
+	case <-t.Context().Done():
+		t.Fatal("no initialize result")
+	}
+	rest := stdioInitialized + line + "\n" + `{"jsonrpc":"2.0","id":3,"method":"tools/list"}` + "\n"
+	if _, err := io.WriteString(client, rest); err != nil {
+		t.Fatalf("write the rest of the input: %v", err)
+	}
+	_ = client.Close()
+	err := <-done
+	return out.out.String(), err
+}
+
+// batchRefusal reports whether out holds the -32600 answer to a refused batch, and whether id 3 was answered.
+func batchRefusal(t *testing.T, out string) (refused, answered bool) {
+	t.Helper()
+	for _, frame := range stdioFrames(t, out) {
+		errObj, _ := frame["error"].(map[string]any)
+		switch {
+		case errObj != nil && errObj["code"] == float64(-32600) && frameID(frame) == "null" &&
+			errObj["message"] == "batch requests are not supported":
+			refused = true
+		case frameID(frame) == "3" && frame["result"] != nil:
+			answered = true
+		}
+	}
+	return refused, answered
+}
+
+const validBatch = `[{"jsonrpc":"2.0","id":10,"method":"tools/list"},{"jsonrpc":"2.0","id":11,"method":"tools/list"}]`
+
+// TestServeStdioRefusesBatchOnSessionsWithoutBatching checks that a valid JSON-RPC batch on a 2025-06-18 or 2025-11-25
+// session is answered with -32600 and the session goes on. The SDK ends the session on such a batch, depending on
+// whether another goroutine has stored the negotiated version yet, so the test runs 50 times per version.
+func TestServeStdioRefusesBatchOnSessionsWithoutBatching(t *testing.T) {
+	t.Parallel()
+
+	for _, version := range []string{"2025-06-18", "2025-11-25"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			for run := range 50 {
+				out, err := serveAfterInitialize(t, version, validBatch)
+				if err != nil {
+					t.Fatalf("run %d: serveStdio returned %v, want nil; output:\n%s", run, err, out)
+				}
+				refused, answered := batchRefusal(t, out)
+				if !refused || !answered {
+					t.Fatalf("run %d: batch refused = %v, tools/list answered = %v; output:\n%s", run, refused, answered, out)
+				}
+			}
+		})
+	}
+}
+
+// TestServeStdioRefusesBatchBeforeTheInitializeResult checks that a batch read before the server has written its
+// initialize result is refused, because the negotiated version is not known yet.
+func TestServeStdioRefusesBatchBeforeTheInitializeResult(t *testing.T) {
+	t.Parallel()
+
+	oldInitialize := strings.Replace(stdioInitialize, "2025-06-18", "2024-11-05", 1)
+	input := oldInitialize + stdioInitialized + validBatch + "\n" + `{"jsonrpc":"2.0","id":3,"method":"tools/list"}` + "\n"
+	var out syncBuffer
+	if err := serveStdio(t.Context(), newTestServer(okBackend()), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("serveStdio returned %v, want nil; output:\n%s", err, out.String())
+	}
+	if refused, answered := batchRefusal(t, out.String()); !refused || !answered {
+		t.Fatalf("batch refused = %v, tools/list answered = %v; output:\n%s", refused, answered, out.String())
+	}
+}
+
+// TestServeStdioPassesBatchOnSessionsWithBatching checks that a batch on a 2024-11-05 or 2025-03-26 session reaches the
+// SDK, which answers it with a batch response, and that batches the SDK would end the session on are still refused.
+func TestServeStdioPassesBatchOnSessionsWithBatching(t *testing.T) {
+	t.Parallel()
+
+	for _, version := range []string{"2024-11-05", "2025-03-26"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			out, err := serveAfterInitialize(t, version, validBatch)
+			if err != nil {
+				t.Fatalf("serveStdio returned %v, want nil; output:\n%s", err, out)
+			}
+			var batchAnswered bool
+			for line := range strings.SplitSeq(out, "\n") {
+				var replies []map[string]any
+				if json.Unmarshal([]byte(line), &replies) == nil && len(replies) == 2 {
+					batchAnswered = true
+				}
+			}
+			if !batchAnswered {
+				t.Fatalf("no batch response with two replies; output:\n%s", out)
+			}
+		})
+	}
+
+	fatal := map[string]string{
+		"a repeated id": `[{"jsonrpc":"2.0","id":7,"method":"tools/list"},{"jsonrpc":"2.0","id":7.0,"method":"tools/list"}]`,
+		// The batch nests 1001 levels and its request 1000, so only the depth of the whole batch is over the SDK limit.
+		"nesting over 1000 levels": `[{"jsonrpc":"2.0","id":8,"method":"tools/list","params":{"p":` + strings.Repeat("[", 998) + strings.Repeat("]", 998) + `}}]`,
+	}
+	for name, line := range fatal {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			out, err := serveAfterInitialize(t, "2025-03-26", line)
+			if err != nil {
+				t.Fatalf("serveStdio returned %v, want nil; output:\n%s", err, out)
+			}
+			var rejected, answered bool
+			for _, frame := range stdioFrames(t, out) {
+				errObj, _ := frame["error"].(map[string]any)
+				switch {
+				case errObj != nil && errObj["code"] == float64(-32600) && frameID(frame) == "null":
+					rejected = true
+				case frameID(frame) == "3" && frame["result"] != nil:
+					answered = true
+				}
+			}
+			if !rejected || !answered {
+				t.Fatalf("Invalid Request = %v, tools/list answered = %v; output:\n%s", rejected, answered, out)
 			}
 		})
 	}

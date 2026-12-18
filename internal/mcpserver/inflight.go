@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -178,10 +179,10 @@ type requestReader struct {
 	ctx     context.Context //nolint:containedctx // io.Reader.Read has no context parameter; ctx bounds the EOF drain wait.
 	in      io.Reader
 	pending *pendingRequests
-	replies io.Writer // stdout; error frames are written through it so they serialize with the SDK's frames.
-	partial []byte    // input after the last newline, not yet a complete line
-	ready   []byte    // accepted lines, each followed by a newline, not yet returned to the SDK
-	readErr error     // error that ends the input, returned once ready is empty
+	replies *responseWriter // stdout; error frames are written through it so they serialize with the SDK's frames.
+	partial []byte          // input after the last newline, not yet a complete line
+	ready   []byte          // accepted lines, each followed by a newline, not yet returned to the SDK
+	readErr error           // error that ends the input, returned once ready is empty
 }
 
 // Read implements io.Reader. On EOF it waits for pending responses before reporting the end of input.
@@ -235,7 +236,7 @@ func (r *requestReader) acceptLine(raw []byte) {
 	if len(line) == 0 {
 		return
 	}
-	if frame := rejectionFrame(line); frame != nil {
+	if frame := rejectionFrame(line, r.replies.protocolVersion()); frame != nil {
 		if _, err := r.replies.Write(frame); err != nil {
 			r.readErr = err
 		}
@@ -247,22 +248,68 @@ func (r *requestReader) acceptLine(raw []byte) {
 }
 
 // responseWriter wraps stdout and marks request IDs settled only after their response is written. Each Write holds
-// mu for the whole frame, so frames from the SDK and from requestReader never interleave.
+// mu for the whole frame, so frames from the SDK and from requestReader never interleave. It also records the protocol
+// version of the initialize result that the server writes, which decides whether requestReader passes batches on.
 type responseWriter struct {
 	out     io.Writer
 	pending *pendingRequests
 	mu      sync.Mutex
 	partial []byte
+	// negotiated holds the protocolVersion of the last initialize result written, and is empty before the first one.
+	negotiated atomic.Value
 }
 
-// Write implements io.Writer and forwards every write to the underlying stream.
+// protocolVersion returns the protocol version of the initialize result that the server has written, or "" when it
+// has written none.
+func (w *responseWriter) protocolVersion() string {
+	v, _ := w.negotiated.Load().(string)
+	return v
+}
+
+// Write implements io.Writer and forwards every write to the underlying stream. The protocol version of an
+// initialize result in p is recorded before the write, so that a client that has read the result and then sends a
+// batch finds the version known.
 func (w *responseWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.recordVersion(p)
 	n, err := w.out.Write(p)
 	if n > 0 {
 		w.partial = append(w.partial, p[:n]...)
 		w.partial = drainLines(w.partial, w.pending.observeWrite)
 	}
 	return n, err
+}
+
+// recordVersion stores the protocol version of every initialize result among the complete frames that p ends, using
+// the unfinished frame of an earlier write as their start.
+func (w *responseWriter) recordVersion(p []byte) {
+	if !bytes.Contains(p, []byte(`"protocolVersion"`)) && !bytes.Contains(w.partial, []byte(`"protocolVersion"`)) {
+		return
+	}
+	data := append(append([]byte(nil), w.partial...), p...)
+	frames := bytes.Split(data, []byte{'\n'})
+	for _, frame := range frames[:len(frames)-1] {
+		if v := initializeResultVersion(frame); v != "" {
+			w.negotiated.Store(v)
+		}
+	}
+}
+
+// initializeResultVersion returns result.protocolVersion of frame when frame is a response that carries one, as the
+// result of initialize does, and "" otherwise.
+func initializeResultVersion(frame []byte) string {
+	if !bytes.Contains(frame, []byte(`"protocolVersion"`)) {
+		return ""
+	}
+	var resp struct {
+		Method *string `json:"method"`
+		Result *struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(frame, &resp); err != nil || resp.Method != nil || resp.Result == nil {
+		return ""
+	}
+	return resp.Result.ProtocolVersion
 }

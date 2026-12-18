@@ -226,12 +226,23 @@ func (r setupRun) jsonHookStep(h jsonHookHarness, path string, desired []hookEnt
 			if err != nil {
 				return err
 			}
+			// What this setup run writes, applied to the current file, tells whether the file's own entries are
+			// exactly setup's (see onlySetupContent). It is computed for undo too, where desired is empty. When the
+			// entries cannot be built (a command that cannot be quoted), the file keeps its backup and undo still runs.
+			ownedOnly := isEmptyContainer(current.doc)
+			if entries, err := h.entries(r.command); err == nil {
+				withSetup, _, err := h.applyOwned(current.doc, entries)
+				if err != nil {
+					return err
+				}
+				ownedOnly = onlySetupContent(current.doc, withoutOwned, withSetup)
+			}
 			updated, _, err := h.applyOwned(current.doc, desired)
 			if err != nil {
 				return err
 			}
 			current.doc = updated
-			_, err = current.save(now, isEmptyContainer(withoutOwned))
+			_, err = current.save(now, ownedOnly)
 			return err
 		},
 	}

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
 
 	"github.com/webtile-oss/track/internal/brand"
@@ -193,6 +194,18 @@ func (f jsonDoc) save(now time.Time, ownedOnly bool) (string, error) {
 		return backup, err
 	}
 	return backup, nil
+}
+
+// onlySetupContent reports whether the configuration document doc holds nothing that setup did not write, so that
+// saving over it needs no backup. That is the case when doc is empty, or when removing setup's entries leaves it empty
+// (withoutOwned) and writing the entries of this setup run into it changes nothing (withSetup). An owned entry that
+// differs from what this setup run writes, for example one whose timeout or matcher the user changed, one with a key
+// the user added, or one that an older version wrote, keeps the backup, because the write would lose that content.
+func onlySetupContent(doc, withoutOwned, withSetup map[string]any) bool {
+	if isEmptyContainer(doc) {
+		return true
+	}
+	return isEmptyContainer(withoutOwned) && reflect.DeepEqual(doc, withSetup)
 }
 
 // isEmptyContainer reports whether v holds no value of its own: an empty object or array, or one whose members are all

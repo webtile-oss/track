@@ -126,12 +126,17 @@ func (r setupRun) jsonServerStep(path string, entry map[string]any, show string)
 			if err != nil {
 				return err
 			}
+			withSetup, err := withMCPServer(current.doc, cursorEntry(r.command))
+			if err != nil {
+				return err
+			}
 			updated, err := withMCPServer(current.doc, entry)
 			if err != nil {
 				return err
 			}
+			ownedOnly := onlySetupContent(current.doc, withoutOwned, withSetup)
 			current.doc = updated
-			_, err = current.save(now, isEmptyContainer(withoutOwned))
+			_, err = current.save(now, ownedOnly)
 			return err
 		},
 	}

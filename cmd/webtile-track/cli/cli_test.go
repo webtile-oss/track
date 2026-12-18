@@ -574,7 +574,7 @@ func TestJSONFailureWritesOneObjectOnStdout(t *testing.T) {
 func TestJSONFailureToReachTheDaemonWritesOneObjectOnStdout(t *testing.T) {
 	isolateUserDirs(t)
 	// A short directory keeps the socket path within the Unix socket limit; t.TempDir names it after the test.
-	short, err := os.MkdirTemp("", "wtj")
+	short, err := os.MkdirTemp("", "wtj") //nolint:usetesting // t.TempDir names the directory after this long test, which makes the socket path longer than the Unix limit.
 	if err != nil {
 		t.Fatalf("create temporary directory: %v", err)
 	}

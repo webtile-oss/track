@@ -119,6 +119,85 @@ func TestDefaultSocketPath(t *testing.T) {
 	}
 }
 
+// TestDefaultSocketPathNeverLeavesASetRuntimeDirectory checks that a set XDG_RUNTIME_DIR never selects the user's
+// /run/user/<uid> directory or cache directory. Those belong to another environment of the same user, so a process
+// with its own runtime directory (a test, a sandbox) would otherwise reach that environment's daemon.
+func TestDefaultSocketPathNeverLeavesASetRuntimeDirectory(t *testing.T) {
+	t.Parallel()
+
+	linuxEnv := func(runtimeDir, cache string) socketEnv {
+		return socketEnv{
+			goos: "linux",
+			getenv: func(name string) string {
+				if name == "XDG_RUNTIME_DIR" {
+					return runtimeDir
+				}
+				return ""
+			},
+			userCacheDir: func() (string, error) { return cache, nil },
+			tempDir:      func() string { return "/tmp" },
+			uid:          1000,
+			privateDir:   func(dir string) bool { return dir == "/run/user/1000" },
+		}
+	}
+	longRuntime := "/" + strings.Repeat("x", 100)
+
+	t.Run("a too-long XDG_RUNTIME_DIR uses a hashed temporary directory", func(t *testing.T) {
+		t.Parallel()
+		got := defaultSocketPath(linuxEnv(longRuntime, "/home/u/.cache"))
+		if !strings.HasPrefix(got, "/tmp/wtt-") || !strings.HasSuffix(got, "/daemon.sock") || len(got) > maxSocketPathLinux {
+			t.Fatalf("defaultSocketPath() = %q, want /tmp/wtt-<hash>/daemon.sock", got)
+		}
+	})
+
+	t.Run("the hashed path depends on the XDG_RUNTIME_DIR value", func(t *testing.T) {
+		t.Parallel()
+		first := defaultSocketPath(linuxEnv(longRuntime, "/home/u/.cache"))
+		second := defaultSocketPath(linuxEnv("/"+strings.Repeat("y", 100), "/home/u/.cache"))
+		if first == second {
+			t.Fatalf("two different too-long XDG_RUNTIME_DIR values share the socket path %q", first)
+		}
+		if again := defaultSocketPath(linuxEnv(longRuntime, "/home/u/.cache")); again != first {
+			t.Fatalf("the fallback path is not stable: %q then %q", first, again)
+		}
+	})
+
+	t.Run("the runtime hash never equals the hash of a cache directory with the same path", func(t *testing.T) {
+		t.Parallel()
+		long := "/" + strings.Repeat("c", 100)
+		withRuntime := defaultSocketPath(linuxEnv(long, "/home/u/.cache"))
+		env := linuxEnv("", long)
+		env.privateDir = func(string) bool { return false }
+		withCache := defaultSocketPath(env)
+		if withRuntime == "" || withRuntime == withCache {
+			t.Fatalf("runtime fallback %q and cache fallback %q must be two different non-empty paths", withRuntime, withCache)
+		}
+	})
+
+	t.Run("a too-long XDG_RUNTIME_DIR with a too-long temporary directory gives no socket path", func(t *testing.T) {
+		t.Parallel()
+		env := linuxEnv(longRuntime, "/home/u/.cache")
+		env.tempDir = func() string { return "/" + strings.Repeat("t", 100) }
+		if got := defaultSocketPath(env); got != "" {
+			t.Fatalf("defaultSocketPath() = %q, want \"\" so that the daemon is reached over TCP", got)
+		}
+	})
+
+	t.Run("a relative XDG_RUNTIME_DIR does not select /run/user", func(t *testing.T) {
+		t.Parallel()
+		if got := defaultSocketPath(linuxEnv("relative/runtime", "/home/u/.cache")); got != "/home/u/.cache/webtile/track/daemon.sock" {
+			t.Fatalf("defaultSocketPath() = %q, want the cache directory", got)
+		}
+	})
+
+	t.Run("an unset XDG_RUNTIME_DIR still uses /run/user", func(t *testing.T) {
+		t.Parallel()
+		if got := defaultSocketPath(linuxEnv("", "/home/u/.cache")); got != "/run/user/1000/webtile/track/daemon.sock" {
+			t.Fatalf("defaultSocketPath() = %q, want /run/user/1000/webtile/track/daemon.sock", got)
+		}
+	})
+}
+
 func TestDaemonEnvIsolatesPiSessionTempVars(t *testing.T) {
 	inherited := []string{
 		"PATH=/usr/bin:/bin",

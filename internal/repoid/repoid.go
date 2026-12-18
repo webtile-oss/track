@@ -19,6 +19,7 @@ import (
 
 	"github.com/webtile-oss/track/internal/config"
 	"github.com/webtile-oss/track/internal/terr"
+	"github.com/webtile-oss/track/internal/workdir"
 )
 
 // gitTimeout bounds each git rev-parse subprocess started by Resolve.
@@ -244,8 +245,12 @@ func canonicalLocation(lay gitLayout, base string) (gitLocation, error) {
 func locateGitProcess(ctx context.Context, dir string) (gitLocation, bool, error) {
 	gitCtx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
+	workDir, err := workdir.Resolve("git", dir)
+	if err != nil {
+		return gitLocation{}, false, err
+	}
 	cmd := exec.CommandContext(gitCtx, "git", "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir")
-	cmd.Dir = dir
+	cmd.Dir = workDir
 	// GIT_OPTIONAL_LOCKS=0 keeps this read-only probe from writing the index or taking optional locks.
 	cmd.Env = append(scrubbedEnv(os.Environ()), "GIT_OPTIONAL_LOCKS=0")
 	cmd.WaitDelay = gitWaitDelay

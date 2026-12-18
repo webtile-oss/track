@@ -18,6 +18,7 @@ import (
 	"github.com/webtile-oss/track/internal/brand"
 	"github.com/webtile-oss/track/internal/config"
 	"github.com/webtile-oss/track/internal/terr"
+	"github.com/webtile-oss/track/internal/workdir"
 )
 
 // gitWaitDelay bounds how long RunGit waits for git's output pipes to close after git exits.
@@ -44,17 +45,21 @@ func RunGit(ctx context.Context, dir string, timeout time.Duration, maxBytes int
 	}
 	gitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	workDir, err := workdir.Resolve("git", dir)
+	if err != nil {
+		return nil, err
+	}
 
 	stdout := &capBuffer{limit: maxBytes, cancel: cancel}
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(gitCtx, "git", args...) //nolint:gosec // G204: fixed binary name; arguments are built by package callers from validated values.
-	cmd.Dir = dir
+	cmd.Dir = workDir
 	cmd.Env = gitEnv(os.Environ())
 	cmd.Stdin = nil
 	cmd.Stdout = stdout
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = gitWaitDelay
-	err := cmd.Run()
+	err = cmd.Run()
 
 	sub := subcommand(args)
 	if ctxErr := ctx.Err(); ctxErr != nil {

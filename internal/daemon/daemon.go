@@ -444,7 +444,7 @@ func resolveIdleTimeout(autoStarted bool, explicit time.Duration) time.Duration 
 
 func newHTTPServer(h http.Handler, logger *slog.Logger, act *activity) *http.Server {
 	return &http.Server{
-		Handler:           act.wrap(h),
+		Handler:           act.wrap(drainUnreadBody(h)),
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       serverIdleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,

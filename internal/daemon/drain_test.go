@@ -88,3 +88,42 @@ func TestRefusedRequestGetsItsErrorBeforeTheConnectionCloses(t *testing.T) {
 		refusedRequestResult(t, addr, 100*time.Millisecond)
 	})
 }
+
+// TestUnsentExpectContinueBodyIsNotDrained sends only the headers of a request with "Expect: 100-continue", as a client
+// does that waits for "100 Continue" before it uploads. The handler returns without reading the body or writing a
+// status. The drain must not read the body, because a read makes net/http send "100 Continue" and invites the upload,
+// so the first status line must be the final 200. (A handler that writes a status first already stops net/http from
+// sending "100 Continue".)
+func TestUnsentExpectContinueBodyIsNotDrained(t *testing.T) {
+	t.Parallel()
+
+	ignore := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	srv := newHTTPServer(ignore, discardLogger(), newActivity())
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	headers := "POST /v1/lookup HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n" +
+		"Content-Length: 4096\r\nExpect: 100-continue\r\n\r\n"
+	if _, err := conn.Write([]byte(headers)); err != nil {
+		t.Fatalf("write headers: %v", err)
+	}
+	status, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read status line: %v", err)
+	}
+	if !strings.HasPrefix(status, "HTTP/1.1 200") {
+		t.Fatalf("first status line = %q, want the final 200 and no 100 Continue", status)
+	}
+}

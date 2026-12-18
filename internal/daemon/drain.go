@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -20,12 +21,16 @@ const (
 // kernel send a reset that can discard the response the client has not read yet. Windows discards such a response, so
 // refused requests (for example 415 or 403) appeared as connection resets there. A body the handler consumed skips the
 // drain.
+//
+// A request with "Expect: 100-continue" whose body the handler never read is not drained either: its client has not
+// sent the body, and a read would make net/http send "100 Continue" and invite the upload that the handler did not
+// want. Such a request is answered at once.
 func drainUnreadBody(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body := &bodyEOFTracker{ReadCloser: r.Body}
 		r.Body = body
 		h.ServeHTTP(w, r)
-		if body.eof {
+		if body.eof || (!body.read && expectsContinue(r)) {
 			return
 		}
 		// The response is intentionally not flushed first: it must be written after the drain, on the same connection.
@@ -36,14 +41,28 @@ func drainUnreadBody(h http.Handler) http.Handler {
 	})
 }
 
-// bodyEOFTracker records whether the request body has been read to io.EOF.
-type bodyEOFTracker struct {
-	io.ReadCloser
-	eof bool
+// expectsContinue reports whether r carries "Expect: 100-continue", matched as net/http matches it.
+func expectsContinue(r *http.Request) bool {
+	for _, value := range r.Header.Values("Expect") {
+		for token := range strings.SplitSeq(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "100-continue") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-// Read implements io.Reader and remembers io.EOF.
+// bodyEOFTracker records whether the request body has been read at all, and whether a read reached io.EOF.
+type bodyEOFTracker struct {
+	io.ReadCloser
+	read bool
+	eof  bool
+}
+
+// Read implements io.Reader and remembers the read and io.EOF.
 func (b *bodyEOFTracker) Read(p []byte) (int, error) {
+	b.read = true
 	n, err := b.ReadCloser.Read(p)
 	if errors.Is(err, io.EOF) {
 		b.eof = true

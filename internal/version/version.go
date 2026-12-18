@@ -35,5 +35,5 @@ func Current() Info {
 
 // String renders a single-line human-readable version summary.
 func (i Info) String() string {
-	return fmt.Sprintf("%s (commit %s, built %s, %s %s)", i.Version, i.Commit, i.Date, i.GoVersion, i.Platform)
+	return fmt.Sprintf("%s (commit %s, built %s, %s, %s)", i.Version, i.Commit, i.Date, i.GoVersion, i.Platform)
 }

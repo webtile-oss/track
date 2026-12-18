@@ -195,3 +195,122 @@ func TestServeStdioDrainsInFlightCallAfterEOF(t *testing.T) {
 		t.Errorf("in-flight call response was not written before stdin EOF completed:\n%s", out.String())
 	}
 }
+
+// stdioFrames decodes each newline-terminated frame in out as a JSON object.
+func stdioFrames(t *testing.T, out string) []map[string]any {
+	t.Helper()
+	var frames []map[string]any
+	for line := range strings.SplitSeq(strings.TrimSuffix(out, "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		var frame map[string]any
+		if err := json.Unmarshal([]byte(line), &frame); err != nil {
+			t.Fatalf("stdout frame is not JSON: %v\n%s", err, line)
+		}
+		frames = append(frames, frame)
+	}
+	return frames
+}
+
+// frameID returns the id of frame as its JSON text, or "null" when the frame has no id.
+func frameID(frame map[string]any) string {
+	id, err := json.Marshal(frame["id"])
+	if err != nil {
+		return ""
+	}
+	return string(id)
+}
+
+func TestServeStdioSurvivesMalformedLines(t *testing.T) {
+	t.Parallel()
+
+	// The second request carries an invalid escape (\U), so it is not JSON and must get a Parse error, not end the session.
+	input := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"x","version":"0"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"p":"C:\Users"}}
+{"jsonrpc":"2.0","id":3,"method":"tools/list"}
+not json at all
+{"jsonrpc":"2.0","id":4,"method":"tools/list"}
+`
+	var out syncBuffer
+	if err := serveStdio(t.Context(), newTestServer(okBackend()), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("serveStdio returned %v at EOF, want nil", err)
+	}
+
+	answered := map[string]bool{}
+	parseErrors := 0
+	for _, frame := range stdioFrames(t, out.String()) {
+		if frame["error"] != nil && frameID(frame) == "null" {
+			errObj, _ := frame["error"].(map[string]any)
+			if errObj["code"] == float64(-32700) {
+				parseErrors++
+			}
+			continue
+		}
+		answered[frameID(frame)] = true
+	}
+	for _, id := range []string{"1", "3", "4"} {
+		if !answered[id] {
+			t.Errorf("no response for id %s; output:\n%s", id, out.String())
+		}
+	}
+	if parseErrors != 2 {
+		t.Errorf("parse errors = %d, want 2; output:\n%s", parseErrors, out.String())
+	}
+}
+
+func TestServeStdioAnswersInvalidRequestsWithoutEndingSession(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		line string
+		id   string
+	}{
+		{"number", `123`, "null"},
+		{"string", `"x"`, "null"},
+		{"true", `true`, "null"},
+		{"null", `null`, "null"},
+		{"empty object", `{}`, "null"},
+		{"no method or id", `{"jsonrpc":"2.0"}`, "null"},
+		{"empty batch", `[]`, "null"},
+		{"batch of a number", `[1]`, "null"},
+		{"wrong version", `{"jsonrpc":"1.0","id":5,"method":"tools/list"}`, "5"},
+		{"object id", `{"jsonrpc":"2.0","id":{},"method":"tools/list"}`, "null"},
+		{"numeric method", `{"jsonrpc":"2.0","id":6,"method":5}`, "6"},
+		{"response with null id", `{"jsonrpc":"2.0","id":null,"result":{}}`, "null"},
+		{"response with string error", `{"jsonrpc":"2.0","id":9,"error":"x"}`, "9"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			input := stdioInitialize + stdioInitialized + tc.line + "\n" + `{"jsonrpc":"2.0","id":3,"method":"tools/list"}` + "\n"
+			var out syncBuffer
+			if err := serveStdio(t.Context(), newTestServer(okBackend()), strings.NewReader(input), &out); err != nil {
+				t.Fatalf("serveStdio returned %v, want nil: the session must survive %s", err, tc.line)
+			}
+
+			var rejected, answeredTools bool
+			for _, frame := range stdioFrames(t, out.String()) {
+				errObj, _ := frame["error"].(map[string]any)
+				switch {
+				case errObj != nil && errObj["code"] == float64(-32600):
+					rejected = true
+					if got := frameID(frame); got != tc.id {
+						t.Errorf("Invalid Request id = %s, want %s", got, tc.id)
+					}
+				case frameID(frame) == "3" && frame["result"] != nil:
+					answeredTools = true
+				}
+			}
+			if !rejected {
+				t.Errorf("no Invalid Request (-32600) reply for %s; output:\n%s", tc.line, out.String())
+			}
+			if !answeredTools {
+				t.Errorf("tools/list (id 3) after %s was not answered; output:\n%s", tc.line, out.String())
+			}
+		})
+	}
+}

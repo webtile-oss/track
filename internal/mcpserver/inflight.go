@@ -148,6 +148,11 @@ func drainLines(buf []byte, observe func([]byte)) []byte {
 		observe(buf[start : start+rel])
 		start += rel + 1
 	}
+	return compactTail(buf, start)
+}
+
+// compactTail moves buf[start:] to the front of buf and returns it, releasing oversized backing arrays once drained.
+func compactTail(buf []byte, start int) []byte {
 	rem := buf[start:]
 	if len(rem) == 0 {
 		if cap(buf) > partialMaxCap {
@@ -167,43 +172,82 @@ func drainLines(buf []byte, observe func([]byte)) []byte {
 	return buf[:n]
 }
 
-// requestReader wraps stdin to track incoming requests and drain in-flight calls on EOF.
+// requestReader wraps stdin to track incoming requests, answer malformed lines with JSON-RPC errors, and drain
+// in-flight calls on EOF. Only well-formed lines reach the SDK, so one bad line cannot end the session.
 type requestReader struct {
-	ctx        context.Context //nolint:containedctx // io.Reader.Read has no context parameter; ctx bounds the EOF drain wait.
-	in         io.Reader
-	pending    *pendingRequests
-	partial    []byte
-	pendingErr error
+	ctx     context.Context //nolint:containedctx // io.Reader.Read has no context parameter; ctx bounds the EOF drain wait.
+	in      io.Reader
+	pending *pendingRequests
+	replies io.Writer // stdout; error frames are written through it so they serialize with the SDK's frames.
+	partial []byte    // input after the last newline, not yet a complete line
+	ready   []byte    // accepted lines, each followed by a newline, not yet returned to the SDK
+	readErr error     // error that ends the input, returned once ready is empty
 }
 
 // Read implements io.Reader. On EOF it waits for pending responses before reporting the end of input.
 func (r *requestReader) Read(p []byte) (int, error) {
-	if r.pendingErr != nil {
-		err := r.pendingErr
-		r.pendingErr = nil
-		r.pending.wait(r.ctx, stdinDrainTimeout)
-		return 0, err
-	}
-	n, err := r.in.Read(p)
-	if n > 0 {
-		r.partial = append(r.partial, p[:n]...)
-		r.partial = drainLines(r.partial, r.pending.observeRead)
-	}
-	if err != nil {
-		if len(r.partial) > 0 {
-			r.pending.observeRead(r.partial)
-			r.partial = nil
+	for len(r.ready) == 0 {
+		if r.readErr != nil {
+			r.pending.wait(r.ctx, stdinDrainTimeout)
+			return 0, r.readErr
+		}
+		n, err := r.in.Read(p)
+		if n == 0 && err == nil {
+			return 0, nil
 		}
 		if n > 0 {
-			r.pendingErr = err
-			return n, nil
+			r.partial = r.acceptLines(append(r.partial, p[:n]...))
 		}
-		r.pending.wait(r.ctx, stdinDrainTimeout)
+		if err != nil {
+			r.acceptLine(r.partial)
+			r.partial = nil
+			if r.readErr == nil {
+				r.readErr = err
+			}
+		}
 	}
-	return n, err
+	n := copy(p, r.ready)
+	r.ready = r.ready[n:]
+	return n, nil
 }
 
-// responseWriter wraps stdout and marks request IDs settled only after their response is written.
+// acceptLines handles every complete line in buf and returns the bytes after the last newline.
+func (r *requestReader) acceptLines(buf []byte) []byte {
+	start := 0
+	for {
+		rel := bytes.IndexByte(buf[start:], '\n')
+		if rel < 0 {
+			break
+		}
+		r.acceptLine(buf[start : start+rel])
+		start += rel + 1
+	}
+	return compactTail(buf, start)
+}
+
+// acceptLine queues one complete input line for the SDK. Blank lines are skipped. A malformed line is answered with a
+// JSON-RPC error instead; if that reply cannot be written, the input ends with the write error.
+func (r *requestReader) acceptLine(raw []byte) {
+	if r.readErr != nil {
+		return
+	}
+	line := bytes.TrimSpace(raw)
+	if len(line) == 0 {
+		return
+	}
+	if frame := rejectionFrame(line); frame != nil {
+		if _, err := r.replies.Write(frame); err != nil {
+			r.readErr = err
+		}
+		return
+	}
+	r.pending.observeRead(line)
+	r.ready = append(r.ready, line...)
+	r.ready = append(r.ready, '\n')
+}
+
+// responseWriter wraps stdout and marks request IDs settled only after their response is written. Each Write holds
+// mu for the whole frame, so frames from the SDK and from requestReader never interleave.
 type responseWriter struct {
 	out     io.Writer
 	pending *pendingRequests
@@ -213,12 +257,12 @@ type responseWriter struct {
 
 // Write implements io.Writer and forwards every write to the underlying stream.
 func (w *responseWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	n, err := w.out.Write(p)
 	if n > 0 {
-		w.mu.Lock()
 		w.partial = append(w.partial, p[:n]...)
 		w.partial = drainLines(w.partial, w.pending.observeWrite)
-		w.mu.Unlock()
 	}
 	return n, err
 }

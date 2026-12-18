@@ -3,14 +3,10 @@
 package workdir
 
 import (
-	"fmt"
 	"unicode/utf16"
 
 	"golang.org/x/sys/windows"
 )
-
-// maxWorkingDirUnits is the first length, in UTF-16 code units, that Windows refuses as a working directory.
-const maxWorkingDirUnits = 248
 
 // shortPathBufferUnits holds the longest path Windows accepts, so GetShortPathName never needs a second call.
 const shortPathBufferUnits = 32767
@@ -24,7 +20,7 @@ func Resolve(program, dir string) (string, error) {
 	if short, ok := shortForm(dir); ok && unitLen(short) < maxWorkingDirUnits {
 		return short, nil
 	}
-	return "", fmt.Errorf("cannot start %s in %s: the path is %d characters and Windows cannot start a program in a folder longer than %d characters; move the workspace to a shorter path (for example with subst)", program, dir, unitLen(dir), maxWorkingDirUnits-1)
+	return "", tooLongError(program, dir, unitLen(dir))
 }
 
 // unitLen returns the length of s in UTF-16 code units, which is how Windows counts path length.

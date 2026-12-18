@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/webtile-oss/track/internal/terr"
 )
 
 func TestResolveLongDirectoryUsesShortFormOrNamesTheCause(t *testing.T) {
@@ -25,6 +27,9 @@ func TestResolveLongDirectoryUsesShortFormOrNamesTheCause(t *testing.T) {
 	if err != nil {
 		if !strings.Contains(err.Error(), "cannot start git in") || !strings.Contains(err.Error(), "subst") {
 			t.Fatalf("Resolve error %q does not name the cause and the fix", err)
+		}
+		if code, ok := terr.CodeOf(err); !ok || code != terr.CodeInvalidRequest {
+			t.Fatalf("Resolve error code = %q, want %s", code, terr.CodeInvalidRequest)
 		}
 		return
 	}

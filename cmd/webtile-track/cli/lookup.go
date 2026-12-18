@@ -36,7 +36,7 @@ func runLookup(ctx context.Context, args []string, e runEnv) int {
 	if err != nil {
 		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
-	b, done, code := openReadOnlyBackend(ctx, e, cf, fs)
+	b, done, code := openReadOnlyBackend(ctx, e, cf, fs, *asJSON)
 	if b == nil {
 		return code
 	}
@@ -97,7 +97,7 @@ func runPrecheck(ctx context.Context, args []string, e runEnv) int {
 	if err != nil {
 		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
-	b, done, code := openReadOnlyBackend(ctx, e, cf, fs)
+	b, done, code := openReadOnlyBackend(ctx, e, cf, fs, *asJSON)
 	if b == nil {
 		return code
 	}
@@ -175,7 +175,7 @@ func runInspect(ctx context.Context, args []string, e runEnv) int {
 	if err != nil {
 		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
-	b, done, code := openReadOnlyBackend(ctx, e, cf, fs)
+	b, done, code := openReadOnlyBackend(ctx, e, cf, fs, *asJSON)
 	if b == nil {
 		return code
 	}

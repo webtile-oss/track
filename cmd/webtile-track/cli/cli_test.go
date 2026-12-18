@@ -568,6 +568,71 @@ func TestJSONFailureWritesOneObjectOnStdout(t *testing.T) {
 	}
 }
 
+// TestJSONFailureToReachTheDaemonWritesOneObjectOnStdout checks the most common --json failure: the command cannot
+// reach or start the daemon. The socket lies under a regular file, so the daemon directory cannot be created and no
+// daemon is started or reached.
+func TestJSONFailureToReachTheDaemonWritesOneObjectOnStdout(t *testing.T) {
+	isolateUserDirs(t)
+	// A short directory keeps the socket path within the Unix socket limit; t.TempDir names it after the test.
+	short, err := os.MkdirTemp("", "wtj")
+	if err != nil {
+		t.Fatalf("create temporary directory: %v", err)
+	}
+	blocker := filepath.Join(short, "f")
+	t.Cleanup(func() {
+		_ = os.Remove(blocker)
+		_ = os.Remove(short)
+	})
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+	for _, args := range [][]string{
+		{"lookup", "--json", "--query", "x"},
+		{"precheck", "--json", "--file", "a.go"},
+		{"inspect", "--json", "--mode", "stats"},
+		{"status", "--json"},
+		{"record", "--json", "--title", "t"},
+		{"feedback", "--json", "--id", "c1", "--result", "worked"},
+		{"mine", "--json"},
+	} {
+		args = append(args, "--workspace", t.TempDir(), "--socket", filepath.Join(blocker, "s"))
+		code, stdout, stderr := runCLI(t, Deps{}, args...)
+		if code != exitFailure {
+			t.Fatalf("%s exit = %d, want %d (stderr=%q)", args[0], code, exitFailure, stderr)
+		}
+		var failure map[string]any
+		if err := json.Unmarshal([]byte(stdout), &failure); err != nil {
+			t.Fatalf("%s stdout is not one JSON object: %v\n%s", args[0], err, stdout)
+		}
+		if failure["success"] != false || failure["code"] != string(terr.CodeDaemonUnavailable) {
+			t.Fatalf("%s failure object = %v, want success false and %s", args[0], failure, terr.CodeDaemonUnavailable)
+		}
+		if msg, _ := failure["error"].(string); !strings.Contains(msg, blocker) || !strings.Contains(stderr, msg) {
+			t.Fatalf("%s failure error = %q, want the stderr message naming %s (stderr=%q)", args[0], msg, blocker, stderr)
+		}
+	}
+}
+
+// TestJSONFailureOfAnInvalidSettingWritesOneObjectOnStdout checks that an invalid WEBTILE_TRACK_* setting, which is
+// found after the flags were parsed, is reported on stdout as a JSON failure too.
+func TestJSONFailureOfAnInvalidSettingWritesOneObjectOnStdout(t *testing.T) {
+	isolateUserDirs(t)
+	t.Setenv(brand.EnvVar("DAEMON_IDLE"), "not-a-duration")
+	for _, command := range []string{"lookup", "doctor"} {
+		code, stdout, stderr := runCLI(t, Deps{}, command, "--json", "--workspace", t.TempDir())
+		if code != exitUsage {
+			t.Fatalf("%s exit = %d, want %d (stderr=%q)", command, code, exitUsage, stderr)
+		}
+		var failure map[string]any
+		if err := json.Unmarshal([]byte(stdout), &failure); err != nil {
+			t.Fatalf("%s stdout is not one JSON object: %v\n%s", command, err, stdout)
+		}
+		if failure["success"] != false || failure["code"] != string(terr.CodeInvalidRequest) {
+			t.Fatalf("%s failure object = %v", command, failure)
+		}
+	}
+}
+
 func TestFlagParseErrorWritesNothingOnStdout(t *testing.T) {
 	t.Parallel()
 

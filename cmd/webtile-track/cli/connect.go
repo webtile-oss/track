@@ -173,32 +173,33 @@ func connectBackendMode(ctx context.Context, s connectSettings, cfg config.Confi
 	return c, c.Close, nil
 }
 
-// openBackend loads the configuration, resolves cf, and connects. On failure it reports the problem on stderr and
-// returns the exit code to return; the backend is nil then.
-func openBackend(ctx context.Context, e runEnv, cf *connectFlags, fs *flag.FlagSet) (model.Backend, func() error, int) {
-	return openBackendMode(ctx, e, cf, fs, false)
+// openBackend loads the configuration, resolves cf, and connects. On failure it reports the problem on stderr, and
+// also as one JSON failure object on stdout when asJSON is set, and returns the exit code to return; the backend is
+// nil then.
+func openBackend(ctx context.Context, e runEnv, cf *connectFlags, fs *flag.FlagSet, asJSON bool) (model.Backend, func() error, int) {
+	return openBackendMode(ctx, e, cf, fs, false, asJSON)
 }
 
 // openReadOnlyBackend is openBackend for commands that only read from the store (lookup, precheck, inspect, status,
 // export), so --standalone works inside read-only sandboxes.
-func openReadOnlyBackend(ctx context.Context, e runEnv, cf *connectFlags, fs *flag.FlagSet) (model.Backend, func() error, int) {
-	return openBackendMode(ctx, e, cf, fs, true)
+func openReadOnlyBackend(ctx context.Context, e runEnv, cf *connectFlags, fs *flag.FlagSet, asJSON bool) (model.Backend, func() error, int) {
+	return openBackendMode(ctx, e, cf, fs, true, asJSON)
 }
 
-func openBackendMode(ctx context.Context, e runEnv, cf *connectFlags, fs *flag.FlagSet, readOnly bool) (model.Backend, func() error, int) {
-	cfg, code, ok := loadConfig(e)
+func openBackendMode(ctx context.Context, e runEnv, cf *connectFlags, fs *flag.FlagSet, readOnly, asJSON bool) (model.Backend, func() error, int) {
+	cfg, code, ok := loadConfig(e, asJSON)
 	if !ok {
 		return nil, nil, code
 	}
 	s := cf.resolve(fs, e.getenv)
 	if !s.standalone && s.socketExplicit {
 		if err := daemon.CheckSocketPath(s.socket); err != nil {
-			return nil, nil, usageError(e.stderr, err)
+			return nil, nil, usageFailure(e.stdout, e.stderr, asJSON, err)
 		}
 	}
 	b, done, err := connectBackendMode(ctx, s, cfg, e, readOnly)
 	if err != nil {
-		return nil, nil, reportError(e.stderr, err)
+		return nil, nil, reportFailure(e.stdout, e.stderr, asJSON, err)
 	}
 	return b, done, exitOK
 }
@@ -251,12 +252,12 @@ func tryDaemon(ctx context.Context, opts daemon.ClientOptions) (*daemon.Client, 
 	return c, health, nil
 }
 
-// loadConfig reads the WEBTILE_TRACK_* environment into a validated config. An invalid setting is reported on stderr
-// and returns exitUsage with ok false.
-func loadConfig(e runEnv) (config.Config, int, bool) {
+// loadConfig reads the WEBTILE_TRACK_* environment into a validated config. An invalid setting is reported on stderr,
+// and also as one JSON failure object on stdout when asJSON is set, and returns exitUsage with ok false.
+func loadConfig(e runEnv, asJSON bool) (config.Config, int, bool) {
 	cfg, err := config.FromEnv(e.getenv)
 	if err != nil {
-		return config.Config{}, usageError(e.stderr, err), false
+		return config.Config{}, usageFailure(e.stdout, e.stderr, asJSON, err), false
 	}
 	return cfg, exitOK, true
 }

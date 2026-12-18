@@ -101,7 +101,7 @@ func runDoctor(ctx context.Context, args []string, e runEnv) int {
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
-	cfg, code, ok := loadConfig(e)
+	cfg, code, ok := loadConfig(e, *asJSON)
 	if !ok {
 		return code
 	}

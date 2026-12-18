@@ -34,7 +34,7 @@ func executeServe(ctx context.Context, args []string, e runEnv, onListening func
 		return code
 	}
 
-	cfg, code, ok := loadConfig(e)
+	cfg, code, ok := loadConfig(e, false)
 	if !ok {
 		return code
 	}

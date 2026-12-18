@@ -19,7 +19,7 @@ func runStop(ctx context.Context, args []string, e runEnv) int {
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
-	cfg, code, ok := loadConfig(e)
+	cfg, code, ok := loadConfig(e, false)
 	if !ok {
 		return code
 	}
@@ -66,7 +66,7 @@ func runStatus(ctx context.Context, args []string, e runEnv) int {
 	if err != nil {
 		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
-	b, done, code := openReadOnlyBackend(ctx, e, cf, fs)
+	b, done, code := openReadOnlyBackend(ctx, e, cf, fs, *asJSON)
 	if b == nil {
 		return code
 	}

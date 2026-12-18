@@ -45,7 +45,7 @@ func runRecord(ctx context.Context, args []string, e runEnv) int {
 	if err != nil {
 		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
-	b, done, code := openBackend(ctx, e, cf, fs)
+	b, done, code := openBackend(ctx, e, cf, fs, *asJSON)
 	if b == nil {
 		return code
 	}
@@ -132,7 +132,7 @@ func runFeedback(ctx context.Context, args []string, e runEnv) int {
 	if err != nil {
 		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
-	b, done, code := openBackend(ctx, e, cf, fs)
+	b, done, code := openBackend(ctx, e, cf, fs, *asJSON)
 	if b == nil {
 		return code
 	}

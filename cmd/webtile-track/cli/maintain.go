@@ -42,7 +42,7 @@ func runMine(ctx context.Context, args []string, e runEnv) int {
 	if err != nil {
 		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
-	b, done, code := openBackend(ctx, e, cf, fs)
+	b, done, code := openBackend(ctx, e, cf, fs, *asJSON)
 	if b == nil {
 		return code
 	}
@@ -86,7 +86,7 @@ func runExport(ctx context.Context, args []string, e runEnv) int {
 			return reportError(e.stderr, fmt.Errorf("resolve --out %q: %w", *out, err))
 		}
 	}
-	b, done, code := openReadOnlyBackend(ctx, e, cf, fs)
+	b, done, code := openReadOnlyBackend(ctx, e, cf, fs, false)
 	if b == nil {
 		return code
 	}
@@ -130,7 +130,7 @@ func runImport(ctx context.Context, args []string, e runEnv) int {
 	if err != nil {
 		return reportError(e.stderr, fmt.Errorf("resolve --path %q: %w", *path, err))
 	}
-	b, done, code := openBackend(ctx, e, cf, fs)
+	b, done, code := openBackend(ctx, e, cf, fs, false)
 	if b == nil {
 		return code
 	}

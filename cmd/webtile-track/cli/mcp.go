@@ -34,7 +34,7 @@ func executeMCP(ctx context.Context, args []string, e runEnv) int {
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
-	cfg, code, ok := loadConfig(e)
+	cfg, code, ok := loadConfig(e, false)
 	if !ok {
 		return code
 	}

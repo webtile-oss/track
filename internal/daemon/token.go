@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/webtile-oss/track/internal/terr"
 )
 
 // tokenFileName names the per-user Bearer token file inside the data directory.
@@ -81,7 +83,7 @@ func LoadOrCreateToken(dataDir string) (string, error) {
 		return "", errors.New("daemon: token directory is not set")
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return "", fmt.Errorf("daemon: create token directory %s: %w", dataDir, err)
+		return "", terr.Wrap(terr.CodeDaemonUnavailable, "daemon: create token directory "+dataDir, err)
 	}
 	path := filepath.Join(dataDir, tokenFileName)
 	token, err := createTokenFile(path)

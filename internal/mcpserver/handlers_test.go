@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"reflect"
 	"strings"
 	"testing"
@@ -310,6 +311,8 @@ func TestBackendErrorsMapToWebtileEnvelope(t *testing.T) {
 		{"typed error keeps code and message", terr.New(terr.CodeNotFound, "card not found"), "NOT_FOUND", "card not found"},
 		{"quarantined keeps code", terr.New(terr.CodeQuarantined, "input quarantined"), "QUARANTINED", "input quarantined"},
 		{"wrapped cause is not leaked", terr.Wrap(terr.CodeStoreUnavailable, "store unavailable", errors.New("/home/u/secret.db is locked")), "STORE_UNAVAILABLE", "store unavailable"},
+		{"store directory keeps the filesystem reason", terr.Wrap(terr.CodeStoreUnavailable, "create store directory /d", &fs.PathError{Op: "mkdir", Path: "/d", Err: errors.New("read-only file system")}), "STORE_UNAVAILABLE", "create store directory /d: read-only file system"},
+		{"daemon directory keeps the filesystem reason", terr.Wrap(terr.CodeDaemonUnavailable, "daemon: create token directory /t", &fs.PathError{Op: "mkdir", Path: "/t", Err: errors.New("read-only file system")}), "DAEMON_UNAVAILABLE", "daemon: create token directory /t: read-only file system"},
 		{"typed internal is sanitized", terr.New(terr.CodeInternal, "sql: no such table cards"), "INTERNAL_ERROR", "internal error"},
 		{"untyped error is sanitized", errors.New("password=hunter2"), "INTERNAL_ERROR", "internal error"},
 		{"deadline maps to timeout", context.DeadlineExceeded, "TIMEOUT", "request timed out"},

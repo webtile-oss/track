@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/webtile-oss/track/internal/brand"
+	"github.com/webtile-oss/track/internal/terr"
 )
 
 // stringList collects a repeatable string flag.
@@ -142,10 +143,28 @@ func writeJSONResult(stdout, stderr io.Writer, v any) int {
 // the caller to the MCP tools (which run outside the sandbox) or --standalone for read-only queries.
 func reportError(stderr io.Writer, err error) int {
 	_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
+	if dir, ok := unwritableDirectory(err); ok {
+		_, _ = fmt.Fprintf(stderr, "hint: %s cannot create the directory %s; set %s to a writable directory (XDG_DATA_HOME also works)\n", brand.BinaryName, dir, brand.EnvVar("DATA_DIR"))
+		return exitFailure
+	}
 	if isSandboxWriteOrSocketErr(err) {
 		_, _ = fmt.Fprintf(stderr, "hint: inside a restricted sandbox, use the %s MCP tools (which run outside the sandbox) or pass --standalone for read-only queries\n", brand.BinaryName)
 	}
 	return exitFailure
+}
+
+// unwritableDirectory returns the directory that err reports as not creatable. Only store and daemon directory
+// failures qualify, so a read-only store file keeps the sandbox hint.
+func unwritableDirectory(err error) (string, bool) {
+	te, ok := errors.AsType[*terr.Error](err)
+	if !ok || (te.Code != terr.CodeStoreUnavailable && te.Code != terr.CodeDaemonUnavailable) {
+		return "", false
+	}
+	pathErr, ok := errors.AsType[*fs.PathError](te)
+	if !ok || pathErr.Op != "mkdir" {
+		return "", false
+	}
+	return pathErr.Path, true
 }
 
 // isSandboxWriteOrSocketErr reports whether err looks like an EPERM, EROFS, or read-only SQLite failure typical of

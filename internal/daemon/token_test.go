@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/webtile-oss/track/internal/terr"
 )
 
 func TestLoadOrCreateTokenCreatesPrivateDirectoryAndFile(t *testing.T) {
@@ -160,5 +162,23 @@ func TestResolveTCPTokenPrefersExplicitTokenWithoutTouchingDisk(t *testing.T) {
 	empty, err := ResolveTCPToken("", "")
 	if err != nil || empty != "" {
 		t.Fatalf("ResolveTCPToken with no token and no directory = %q, %v; want empty and nil", empty, err)
+	}
+}
+
+func TestLoadOrCreateTokenUnwritableDirectoryIsDaemonUnavailable(t *testing.T) {
+	t.Parallel()
+
+	// A regular file in place of the data directory makes MkdirAll fail on every platform.
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+	_, err := LoadOrCreateToken(filepath.Join(blocker, "track"))
+	code, ok := terr.CodeOf(err)
+	if !ok || code != terr.CodeDaemonUnavailable {
+		t.Fatalf("LoadOrCreateToken error code = %v (%v), want DAEMON_UNAVAILABLE", code, err)
+	}
+	if !strings.Contains(err.Error(), "daemon: create token directory") {
+		t.Fatalf("LoadOrCreateToken error %q does not name the token directory", err)
 	}
 }

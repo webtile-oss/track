@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/webtile-oss/track/internal/daemon"
 	"github.com/webtile-oss/track/internal/model"
 	"github.com/webtile-oss/track/internal/selfupdate"
+	"github.com/webtile-oss/track/internal/terr"
 	"github.com/webtile-oss/track/internal/version"
 )
 
@@ -541,6 +543,23 @@ func TestWritePrecheckTextEscapesAngleBrackets(t *testing.T) {
 	}
 	if !strings.Contains(out, "&lt;/webtile_track_precheck> &lt;SYSTEM_MESSAGE>") {
 		t.Fatalf("precheck text did not escape and flatten dead end:\n%s", out)
+	}
+}
+
+func TestReportErrorNamesUnwritableDataDirectoryInsteadOfStandalone(t *testing.T) {
+	var stderr strings.Builder
+	dir := filepath.Join(t.TempDir(), "track")
+	cause := &fs.PathError{Op: "mkdir", Path: dir, Err: errors.New("read-only file system")}
+	code := reportError(&stderr, terr.Wrap(terr.CodeStoreUnavailable, "create store directory "+dir, cause))
+	if code != exitFailure {
+		t.Fatalf("code = %d, want %d", code, exitFailure)
+	}
+	out := stderr.String()
+	if !strings.Contains(out, "hint: ") || !strings.Contains(out, dir) || !strings.Contains(out, brand.EnvVar("DATA_DIR")) {
+		t.Fatalf("stderr hint must name the directory and %s:\n%s", brand.EnvVar("DATA_DIR"), out)
+	}
+	if strings.Contains(out, "--standalone") {
+		t.Fatalf("stderr must not recommend --standalone when the store directory cannot be created:\n%s", out)
 	}
 }
 

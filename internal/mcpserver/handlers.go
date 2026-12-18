@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"runtime/debug"
 
@@ -214,13 +215,27 @@ func toolError(ctx context.Context, logger *slog.Logger, tool string, err error)
 			logger.ErrorContext(ctx, "mcp tool internal error", "tool", tool, "err", err)
 			return terr.CodeInternal, internalMessage
 		}
-		return te.Code, te.Message
+		return te.Code, clientMessage(te)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return terr.CodeTimeout, "request timed out"
 	}
 	logger.ErrorContext(ctx, "mcp tool failed", "tool", tool, "err", err)
 	return terr.CodeInternal, internalMessage
+}
+
+// clientMessage returns the message sent for a typed error. A store or daemon failure caused by a filesystem error
+// keeps that error's reason, for example "read-only file system", because the caller must act on it. Every other
+// cause stays hidden, since it may contain internal detail.
+func clientMessage(te *terr.Error) string {
+	if te.Code != terr.CodeStoreUnavailable && te.Code != terr.CodeDaemonUnavailable {
+		return te.Message
+	}
+	pathErr, ok := errors.AsType[*fs.PathError](te)
+	if !ok {
+		return te.Message
+	}
+	return te.Message + ": " + pathErr.Err.Error()
 }
 
 // failure formats code and msg as an isError CallToolResult with the Webtile failure envelope.

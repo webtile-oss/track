@@ -222,12 +222,16 @@ func (r setupRun) jsonHookStep(h jsonHookHarness, path string, desired []hookEnt
 			if err != nil {
 				return err
 			}
+			withoutOwned, _, err := h.applyOwned(current.doc, nil)
+			if err != nil {
+				return err
+			}
 			updated, _, err := h.applyOwned(current.doc, desired)
 			if err != nil {
 				return err
 			}
 			current.doc = updated
-			_, err = current.save(now)
+			_, err = current.save(now, isEmptyContainer(withoutOwned))
 			return err
 		},
 	}

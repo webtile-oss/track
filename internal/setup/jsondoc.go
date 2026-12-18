@@ -164,15 +164,23 @@ func jsonObjectField(doc map[string]any, key string) (map[string]any, error) {
 	return obj, nil
 }
 
-// save writes f atomically after creating an exclusive backup of any existing file. It returns the backup
-// path, or "" when the file was new.
-func (f jsonDoc) save(now time.Time) (string, error) {
+// save writes f atomically. ownedOnly reports that the file held only entries that setup owns, so nothing of the
+// user's is at risk and no backup is written. When f is then an empty object, the file is deleted rather than left as
+// {}. For any other existing file, save first writes an exclusive backup and returns its path, or "" when the file was
+// new.
+func (f jsonDoc) save(now time.Time, ownedOnly bool) (string, error) {
+	if ownedOnly && f.exists && len(f.doc) == 0 {
+		if err := os.Remove(f.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		return "", nil
+	}
 	data, err := encodeJSONObject(f.doc)
 	if err != nil {
 		return "", err
 	}
 	backup := ""
-	if f.exists {
+	if f.exists && !ownedOnly {
 		backup, err = writeBackupFile(jsonBackupPath(f.path, now), f.raw)
 		if err != nil {
 			return "", fmt.Errorf("backup %s: %w", f.path, err)
@@ -185,6 +193,29 @@ func (f jsonDoc) save(now time.Time) (string, error) {
 		return backup, err
 	}
 	return backup, nil
+}
+
+// isEmptyContainer reports whether v holds no value of its own: an empty object or array, or one whose members are all
+// empty containers. Such a value is what removing setup's entries leaves behind.
+func isEmptyContainer(v any) bool {
+	switch t := v.(type) {
+	case map[string]any:
+		for _, child := range t {
+			if !isEmptyContainer(child) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		for _, child := range t {
+			if !isEmptyContainer(child) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // jsonBackupPath returns the backup filename written beside path before modifying it.

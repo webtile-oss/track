@@ -181,7 +181,7 @@ func TestJSONDocSaveKeepsNumbersExact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if _, err := file.save(testNow()); err != nil {
+	if _, err := file.save(testNow(), false); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 	saved := readTestFile(t, path)
@@ -347,9 +347,13 @@ func TestHooksClaudeNullTimeoutNotebookEditAndAgyUndoOrphan(t *testing.T) {
 	if code != ExitOK {
 		t.Fatalf("agy undo exit = %d (stderr=%q)", code, stderr)
 	}
-	afterAgy := readTestJSON(t, agyPath)
-	if _, exists := afterAgy["webtile-track"]; exists {
-		t.Fatalf("agy --undo left orphan webtile-track shell behind: %v", afterAgy)
+	if _, err := os.Stat(agyPath); err == nil {
+		afterAgy := readTestJSON(t, agyPath)
+		if _, exists := afterAgy["webtile-track"]; exists {
+			t.Fatalf("agy --undo left orphan webtile-track shell behind: %v", afterAgy)
+		}
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("stat agy hooks file: %v", err)
 	}
 }
 

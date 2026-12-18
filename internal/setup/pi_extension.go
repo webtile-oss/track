@@ -256,7 +256,7 @@ func (r setupRun) planPiExtension(wire, skipped bool) setupPlan {
 			p.state, p.verb = setupChange, "remove"
 			p.detail = t.path
 			p.steps = []setupStep{piExtRemoveStep(t)}
-		case bytes.Equal(file.data, want) && file.perm == piExtensionMode:
+		case bytes.Equal(file.data, want) && sameFileMode(file.perm, piExtensionMode):
 			p.state = setupUnchanged
 			p.detail = "already wired in " + t.path + ", not touched"
 		default:

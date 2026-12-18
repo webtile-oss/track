@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/webtile-oss/track/internal/agentskill"
@@ -77,6 +78,16 @@ type skillFile struct {
 	data   []byte
 	perm   fs.FileMode
 	reason string
+}
+
+// modeBitsStored reports whether the platform keeps POSIX permission bits. Windows reports 0666 for every writable file
+// and cannot store other modes, so sameFileMode ignores the bits there.
+var modeBitsStored = runtime.GOOS != "windows"
+
+// sameFileMode reports whether got matches the mode setup wants. Without stored mode bits, any file matches, so an
+// identical second setup run does not rewrite a file only because Windows reports a different mode.
+func sameFileMode(got, want fs.FileMode) bool {
+	return !modeBitsStored || got == want
 }
 
 // skillFileMode is the mode of a SKILL.md file that setup writes. The file holds no secret, and
@@ -271,7 +282,7 @@ func (r setupRun) planSkill(t skillTarget, want []byte) setupPlan {
 		case r.undo:
 			p.state, p.verb = setupChange, "remove"
 			p.steps = []setupStep{skillRemoveStep(t)}
-		case bytes.Equal(file.data, want) && file.perm == skillFileMode:
+		case bytes.Equal(file.data, want) && sameFileMode(file.perm, skillFileMode):
 			p.state = setupUnchanged
 			p.detail = "up to date in " + t.path + ", not touched"
 		default:

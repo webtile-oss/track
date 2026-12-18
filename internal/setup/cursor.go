@@ -122,12 +122,16 @@ func (r setupRun) jsonServerStep(path string, entry map[string]any, show string)
 			if err != nil {
 				return err
 			}
+			withoutOwned, err := withMCPServer(current.doc, nil)
+			if err != nil {
+				return err
+			}
 			updated, err := withMCPServer(current.doc, entry)
 			if err != nil {
 				return err
 			}
 			current.doc = updated
-			_, err = current.save(now)
+			_, err = current.save(now, isEmptyContainer(withoutOwned))
 			return err
 		},
 	}

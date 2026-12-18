@@ -20,7 +20,7 @@ func startRefusingServer(t *testing.T) string {
 		http.Error(w, `{"success":false,"code":"UNSUPPORTED_MEDIA_TYPE"}`, http.StatusUnsupportedMediaType)
 	})
 	srv := newHTTPServer(refuse, discardLogger(), newActivity())
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -35,7 +35,7 @@ func startRefusingServer(t *testing.T) string {
 func refusedRequestResult(t *testing.T, addr string, bodyDelay time.Duration) {
 	t.Helper()
 
-	conn, err := net.Dial("tcp", addr)
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", addr)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}

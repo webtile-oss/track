@@ -16,11 +16,11 @@ func runEval(ctx context.Context, args []string, e runEnv) int {
 		return code
 	}
 	if e.deps.RunEval == nil {
-		return reportError(e.stderr, errors.New("eval is not available in this build"))
+		return reportFailure(e.stdout, e.stderr, *asJSON, errors.New("eval is not available in this build"))
 	}
 	ws, err := resolveWorkspace(*workspace)
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	if err := e.deps.RunEval(ctx, ws, *asJSON, e.stdout, e.stderr); err != nil {
 		return reportError(e.stderr, fmt.Errorf("eval: %w", err))

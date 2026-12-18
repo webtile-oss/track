@@ -108,7 +108,7 @@ func runDoctor(ctx context.Context, args []string, e runEnv) int {
 	s := cf.resolve(fs, e.getenv)
 	if s.socketExplicit {
 		if err := daemon.CheckSocketPath(s.socket); err != nil {
-			return usageError(e.stderr, err)
+			return usageFailure(e.stdout, e.stderr, *asJSON, err)
 		}
 	}
 	report, checks, failed := buildDoctorReport(ctx, cfg, s, *workspace, e)

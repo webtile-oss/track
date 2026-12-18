@@ -30,11 +30,11 @@ func runLookup(ctx context.Context, args []string, e runEnv) int {
 		return code
 	}
 	if *limit < 0 {
-		return usageError(e.stderr, fmt.Errorf("--limit must be >= 0, got %d", *limit))
+		return usageFailure(e.stdout, e.stderr, *asJSON, fmt.Errorf("--limit must be >= 0, got %d", *limit))
 	}
 	ws, err := resolveWorkspace(*workspace)
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	b, done, code := openReadOnlyBackend(ctx, e, cf, fs)
 	if b == nil {
@@ -53,7 +53,7 @@ func runLookup(ctx context.Context, args []string, e runEnv) int {
 		Limit:        *limit,
 	})
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	if *asJSON {
 		return writeJSONResult(e.stdout, e.stderr, resp)
@@ -88,14 +88,14 @@ func runPrecheck(ctx context.Context, args []string, e runEnv) int {
 		return code
 	}
 	if len(files) == 0 {
-		return usageError(e.stderr, fmt.Errorf("--file is required"))
+		return usageFailure(e.stdout, e.stderr, *asJSON, fmt.Errorf("--file is required"))
 	}
 	if *limit < 0 {
-		return usageError(e.stderr, fmt.Errorf("--limit must be >= 0, got %d", *limit))
+		return usageFailure(e.stdout, e.stderr, *asJSON, fmt.Errorf("--limit must be >= 0, got %d", *limit))
 	}
 	ws, err := resolveWorkspace(*workspace)
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	b, done, code := openReadOnlyBackend(ctx, e, cf, fs)
 	if b == nil {
@@ -110,7 +110,7 @@ func runPrecheck(ctx context.Context, args []string, e runEnv) int {
 		Limit:        *limit,
 	})
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	if *asJSON {
 		return writeJSONResult(e.stdout, e.stderr, resp)
@@ -163,17 +163,17 @@ func runInspect(ctx context.Context, args []string, e runEnv) int {
 	switch modeName {
 	case "card", "drafts", "stats", "quarantine":
 	default:
-		return usageError(e.stderr, fmt.Errorf("--mode must be card, drafts, stats, or quarantine, got %q", modeName))
+		return usageFailure(e.stdout, e.stderr, *asJSON, fmt.Errorf("--mode must be card, drafts, stats, or quarantine, got %q", modeName))
 	}
 	if modeName == "card" && *id == "" {
-		return usageError(e.stderr, fmt.Errorf("--id is required in card mode"))
+		return usageFailure(e.stdout, e.stderr, *asJSON, fmt.Errorf("--id is required in card mode"))
 	}
 	if *limit < 0 {
-		return usageError(e.stderr, fmt.Errorf("--limit must be >= 0, got %d", *limit))
+		return usageFailure(e.stdout, e.stderr, *asJSON, fmt.Errorf("--limit must be >= 0, got %d", *limit))
 	}
 	ws, err := resolveWorkspace(*workspace)
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	b, done, code := openReadOnlyBackend(ctx, e, cf, fs)
 	if b == nil {
@@ -183,7 +183,7 @@ func runInspect(ctx context.Context, args []string, e runEnv) int {
 
 	resp, err := b.Inspect(ctx, model.InspectRequest{Workspace: ws, ID: *id, Mode: modeName, Limit: *limit})
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	if *asJSON {
 		return writeJSONResult(e.stdout, e.stderr, resp)

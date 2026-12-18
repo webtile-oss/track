@@ -546,6 +546,40 @@ func TestWritePrecheckTextEscapesAngleBrackets(t *testing.T) {
 	}
 }
 
+func TestJSONFailureWritesOneObjectOnStdout(t *testing.T) {
+	t.Parallel()
+
+	code, stdout, stderr := runCLI(t, Deps{}, "lookup", "--json", "--limit", "-1")
+	if code != exitUsage {
+		t.Fatalf("exit = %d, want %d (stderr=%q)", code, exitUsage, stderr)
+	}
+	if !strings.Contains(stderr, "--limit must be >= 0, got -1") {
+		t.Fatalf("stderr = %q, want the usage message", stderr)
+	}
+	var failure map[string]any
+	if err := json.Unmarshal([]byte(stdout), &failure); err != nil {
+		t.Fatalf("stdout is not one JSON object: %v\n%s", err, stdout)
+	}
+	if failure["success"] != false || failure["code"] != string(terr.CodeInvalidRequest) || failure["error"] != "--limit must be >= 0, got -1" {
+		t.Fatalf("failure object = %v", failure)
+	}
+	if _, hasHint := failure["hint"]; hasHint {
+		t.Fatalf("failure object has a hint without a sandbox or directory cause: %v", failure)
+	}
+}
+
+func TestFlagParseErrorWritesNothingOnStdout(t *testing.T) {
+	t.Parallel()
+
+	code, stdout, _ := runCLI(t, Deps{}, "lookup", "--json", "--no-such-flag")
+	if code != exitUsage {
+		t.Fatalf("exit = %d, want %d", code, exitUsage)
+	}
+	if stdout != "" {
+		t.Fatalf("flag parse error wrote stdout %q, want nothing", stdout)
+	}
+}
+
 func TestReportErrorNamesUnwritableDataDirectoryInsteadOfStandalone(t *testing.T) {
 	var stderr strings.Builder
 	dir := filepath.Join(t.TempDir(), "track")

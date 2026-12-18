@@ -138,19 +138,74 @@ func writeJSONResult(stdout, stderr io.Writer, v any) int {
 	return exitOK
 }
 
-// reportError prints err on stderr as a webtile-track diagnostic and returns exitFailure. When err indicates a
-// sandbox permission or read-only filesystem restriction (EPERM/EROFS/SQLITE_READONLY), an actionable hint directs
-// the caller to the MCP tools (which run outside the sandbox) or --standalone for read-only queries.
+// reportError prints err on stderr as a webtile-track diagnostic, followed by its hint when there is one, and returns
+// exitFailure. An unwritable directory and an EPERM, EROFS, or SQLITE_READONLY failure each get a hint (see errorHint).
 func reportError(stderr io.Writer, err error) int {
 	_, _ = fmt.Fprintf(stderr, "%s: %v\n", brand.BinaryName, err)
-	if dir, ok := unwritableDirectory(err); ok {
-		_, _ = fmt.Fprintf(stderr, "hint: %s cannot create the directory %s; set %s to a writable directory (XDG_DATA_HOME also works)\n", brand.BinaryName, dir, brand.EnvVar("DATA_DIR"))
-		return exitFailure
-	}
-	if isSandboxWriteOrSocketErr(err) {
-		_, _ = fmt.Fprintf(stderr, "hint: inside a restricted sandbox, use the %s MCP tools (which run outside the sandbox) or pass --standalone for read-only queries\n", brand.BinaryName)
+	if hint := errorHint(err); hint != "" {
+		_, _ = fmt.Fprintf(stderr, "hint: %s\n", hint)
 	}
 	return exitFailure
+}
+
+// jsonFailure is the stdout object of a failed command that was run with --json.
+type jsonFailure struct {
+	Success bool      `json:"success"`
+	Code    terr.Code `json:"code"`
+	Error   string    `json:"error"`
+	Hint    string    `json:"hint,omitempty"`
+}
+
+// reportFailure reports err for a command that failed after its flags were parsed. It always writes the stderr
+// diagnostic and returns exitFailure. When asJSON is set, it also writes one JSON failure object to stdout.
+func reportFailure(stdout, stderr io.Writer, asJSON bool, err error) int {
+	code := reportError(stderr, err)
+	if asJSON {
+		writeFailureJSON(stdout, failureOf(err))
+	}
+	return code
+}
+
+// usageFailure is reportFailure for a validation error, which exits with exitUsage. Its JSON code is INVALID_REQUEST.
+func usageFailure(stdout, stderr io.Writer, asJSON bool, err error) int {
+	usageError(stderr, err)
+	if asJSON {
+		writeFailureJSON(stdout, jsonFailure{Success: false, Code: terr.CodeInvalidRequest, Error: err.Error()})
+	}
+	return exitUsage
+}
+
+// failureOf returns the JSON failure object for a runtime error. The error text drops its leading code, which is
+// reported on its own field.
+func failureOf(err error) jsonFailure {
+	code, ok := terr.CodeOf(err)
+	if !ok {
+		code = terr.CodeInternal
+	}
+	return jsonFailure{
+		Success: false,
+		Code:    code,
+		Error:   strings.TrimPrefix(err.Error(), string(code)+": "),
+		Hint:    errorHint(err),
+	}
+}
+
+// writeFailureJSON writes failure as one compact JSON object on stdout. A write error is ignored because the stderr
+// diagnostic already reports the failure.
+func writeFailureJSON(stdout io.Writer, failure jsonFailure) {
+	_ = writeCompactJSON(stdout, failure)
+}
+
+// errorHint returns the hint for err, or "" when none applies. An unwritable directory names the directory and the
+// variable that moves the data directory. A sandbox permission or read-only failure points at the MCP tools.
+func errorHint(err error) string {
+	if dir, ok := unwritableDirectory(err); ok {
+		return fmt.Sprintf("%s cannot create the directory %s; set %s to a writable directory (XDG_DATA_HOME also works)", brand.BinaryName, dir, brand.EnvVar("DATA_DIR"))
+	}
+	if isSandboxWriteOrSocketErr(err) {
+		return fmt.Sprintf("inside a restricted sandbox, use the %s MCP tools (which run outside the sandbox) or pass --standalone for read-only queries", brand.BinaryName)
+	}
+	return ""
 }
 
 // unwritableDirectory returns the directory that err reports as not creatable. Only store and daemon directory

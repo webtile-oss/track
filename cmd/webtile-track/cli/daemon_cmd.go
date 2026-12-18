@@ -64,7 +64,7 @@ func runStatus(ctx context.Context, args []string, e runEnv) int {
 	}
 	ws, err := resolveWorkspace(*workspace)
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	b, done, code := openReadOnlyBackend(ctx, e, cf, fs)
 	if b == nil {
@@ -73,7 +73,7 @@ func runStatus(ctx context.Context, args []string, e runEnv) int {
 	defer func() { _ = done() }()
 	st, err := b.Status(ctx, model.StatusRequest{Workspace: ws})
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	if *asJSON {
 		return writeJSONResult(e.stdout, e.stderr, st)

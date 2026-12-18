@@ -33,14 +33,14 @@ func runMine(ctx context.Context, args []string, e runEnv) int {
 	}
 	modeName := strings.ToLower(strings.TrimSpace(*mode))
 	if !slices.Contains(mineModes, modeName) {
-		return usageError(e.stderr, fmt.Errorf("--mode must be git, sessions, or all, got %q", *mode))
+		return usageFailure(e.stdout, e.stderr, *asJSON, fmt.Errorf("--mode must be git, sessions, or all, got %q", *mode))
 	}
 	if *maxCommits < 0 {
-		return usageError(e.stderr, fmt.Errorf("--max-commits must be >= 0, got %d", *maxCommits))
+		return usageFailure(e.stdout, e.stderr, *asJSON, fmt.Errorf("--max-commits must be >= 0, got %d", *maxCommits))
 	}
 	ws, err := resolveWorkspace(*workspace)
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	b, done, code := openBackend(ctx, e, cf, fs)
 	if b == nil {
@@ -56,7 +56,7 @@ func runMine(ctx context.Context, args []string, e runEnv) int {
 		SessionPaths: []string(sessionPaths),
 	})
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	if *asJSON {
 		return writeJSONResult(e.stdout, e.stderr, resp)

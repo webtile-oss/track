@@ -39,11 +39,11 @@ func runRecord(ctx context.Context, args []string, e runEnv) int {
 		return code
 	}
 	if strings.TrimSpace(*title) == "" {
-		return usageError(e.stderr, fmt.Errorf("--title is required"))
+		return usageFailure(e.stdout, e.stderr, *asJSON, fmt.Errorf("--title is required"))
 	}
 	ws, err := resolveWorkspace(*workspace)
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	b, done, code := openBackend(ctx, e, cf, fs)
 	if b == nil {
@@ -71,7 +71,7 @@ func runRecord(ctx context.Context, args []string, e runEnv) int {
 		Source:        model.SourceCLI,
 	})
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	code = exitOK
 	if resp.Quarantined {
@@ -120,17 +120,17 @@ func runFeedback(ctx context.Context, args []string, e runEnv) int {
 		return code
 	}
 	if *id == "" {
-		return usageError(e.stderr, fmt.Errorf("--id is required"))
+		return usageFailure(e.stdout, e.stderr, *asJSON, fmt.Errorf("--id is required"))
 	}
 	outcome := model.OutcomeResult(strings.ToLower(strings.TrimSpace(*result)))
 	switch outcome {
 	case model.OutcomeWorked, model.OutcomeFailed, model.OutcomeStale, model.OutcomeDidNotApply:
 	default:
-		return usageError(e.stderr, fmt.Errorf("--result must be worked, failed, stale, or did_not_apply, got %q", *result))
+		return usageFailure(e.stdout, e.stderr, *asJSON, fmt.Errorf("--result must be worked, failed, stale, or did_not_apply, got %q", *result))
 	}
 	ws, err := resolveWorkspace(*workspace)
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	b, done, code := openBackend(ctx, e, cf, fs)
 	if b == nil {
@@ -146,7 +146,7 @@ func runFeedback(ctx context.Context, args []string, e runEnv) int {
 		Note:      *note,
 	})
 	if err != nil {
-		return reportError(e.stderr, err)
+		return reportFailure(e.stdout, e.stderr, *asJSON, err)
 	}
 	if *asJSON {
 		return writeJSONResult(e.stdout, e.stderr, resp)

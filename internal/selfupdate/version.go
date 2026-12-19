@@ -38,6 +38,12 @@ func IsReleaseVersion(v string) bool {
 	return ok
 }
 
+// UpdateAvailable reports whether latest names a release newer than current, a release build. A
+// dev build or a commit hash never has an update available.
+func UpdateAvailable(current, latest string) bool {
+	return IsReleaseVersion(current) && isNewer(current, latest)
+}
+
 // isNewer reports whether latest is a release version strictly newer than current.
 func isNewer(current, latest string) bool {
 	cmp, ok := CompareVersions(current, latest)

@@ -1,7 +1,6 @@
 package setup
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -12,16 +11,14 @@ import (
 	"github.com/webtile-oss/track/internal/selfupdate"
 )
 
-// setupUpdateCheckQuestion is asked once on the controlling terminal when update-check is unset.
-const setupUpdateCheckQuestion = "Check GitHub once a day for new " + brand.BinaryName + " releases? Your agent tells you when one is out."
-
-// updateCheckNoTerminalLine is printed when setup cannot open a terminal to ask about release checks.
-const updateCheckNoTerminalLine = "update check: off, not asked: no terminal to answer on. Turn it on with: " + brand.BinaryName + " setup --update-check=on"
+// updateCheckDefaultLine is printed when neither the setting file nor the environment decides, so
+// the daily release check runs by default. It only notifies: the agent offers an update and the
+// user decides.
+const updateCheckDefaultLine = "update check: on (default): once a day " + brand.BinaryName + " asks GitHub for the latest release, and your agent offers you an update when one is out; nothing is installed without your consent. Turn it off with: " + brand.BinaryName + " setup --update-check=off"
 
 // updateCheckRequest holds the setup flags that affect the daily update check setting.
 type updateCheckRequest struct {
 	value string
-	yes   bool
 	undo  bool
 	dry   bool
 }
@@ -32,19 +29,16 @@ type updateCheckAction int
 const (
 	// updateCheckDone means the status, dry-run plan, explicit write, or error was already handled.
 	updateCheckDone updateCheckAction = iota + 1
-	// updateCheckAsk means setup should ask once on the controlling terminal.
-	updateCheckAsk
 	// updateCheckRemove means --undo found an existing setting file to delete after confirmation.
 	updateCheckRemove
 )
 
 // updateCheckPlan is the planned update-check work for one setup invocation.
 type updateCheckPlan struct {
-	action   updateCheckAction
-	path     string
-	envValue string
-	written  bool
-	failed   bool
+	action  updateCheckAction
+	path    string
+	written bool
+	failed  bool
 }
 
 // planUpdateCheck resolves what setup will do for the daily release check and writes its status line to
@@ -109,21 +103,10 @@ func planUpdateCheck(env Env, req updateCheckRequest, stdout io.Writer) updateCh
 		return updateCheckPlan{action: updateCheckDone}
 	}
 
-	if req.yes {
-		_, _ = fmt.Fprintf(stdout, "update check: off (not set); --yes never turns the daily release check on. Turn it on with: %s setup --update-check=on\n", brand.BinaryName)
-		return updateCheckPlan{action: updateCheckDone}
-	}
-	if req.dry {
-		_, _ = fmt.Fprintln(stdout, "update check: off; a real run asks about it, or leaves it off with --yes")
-		return updateCheckPlan{action: updateCheckDone}
-	}
-	return updateCheckPlan{action: updateCheckAsk, path: path, envValue: envValue}
-}
-
-// askAndWriteUpdateCheck asks the daily release check question on r and saves the answer. The default is no, so
-// pressing Enter leaves the check off.
-func askAndWriteUpdateCheck(p updateCheckPlan, r *bufio.Reader, stdout, stderr io.Writer) (failed bool) {
-	return writeUpdateCheck(p.path, askSetupReaderDefaultNo(stderr, r, setupUpdateCheckQuestion), p.envValue, false, stdout)
+	// Nobody chose, so the check is on by default. Setup writes nothing for it, so --update-check=off
+	// stays the one explicit choice that turns it off.
+	_, _ = fmt.Fprintln(stdout, updateCheckDefaultLine)
+	return updateCheckPlan{action: updateCheckDone}
 }
 
 // updateCheckStateWord names the on or off state.

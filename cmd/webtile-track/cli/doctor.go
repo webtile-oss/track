@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/webtile-oss/track/internal/brand"
 	"github.com/webtile-oss/track/internal/config"
 	"github.com/webtile-oss/track/internal/daemon"
 	"github.com/webtile-oss/track/internal/harnesscan"
@@ -349,9 +350,10 @@ func checkHarnesses() (harnesscan.Result, []doctorCheck, []doctorHarnessInfo, bo
 	return scan, checks, infos, failed
 }
 
-// checkUpdateCheck reports the effective state of the opt-in daily release check.
+// checkUpdateCheck reports the effective state of the daily release check, which is on by default, and
+// warns while the cache names a release newer than this build.
 func checkUpdateCheck(cfg config.Config) doctorCheck {
-	setting, _, err := releaseCheckPaths()
+	setting, cachePath, err := releaseCheckPaths()
 	if err != nil {
 		return doctorCheck{name: "release check", state: checkWarn, detail: err.Error()}
 	}
@@ -363,5 +365,13 @@ func checkUpdateCheck(cfg config.Config) doctorCheck {
 	if state.On {
 		word = "on"
 	}
-	return doctorCheck{name: "release check", state: checkOK, detail: word + " (" + state.DescribeSource() + ")"}
+	check := doctorCheck{name: "release check", state: checkOK, detail: word + " (" + state.DescribeSource() + ")"}
+	if cache, found, err := selfupdate.ReadCache(cachePath); err == nil && found && selfupdate.UpdateAvailable(doctorVersion, cache.Latest) {
+		check.state = checkWarn
+		check.detail += "; an update with bug fixes and new features is available: run " + brand.BinaryName + " update"
+	}
+	return check
 }
+
+// doctorVersion is the version that checkUpdateCheck compares with the latest release. A test replaces it.
+var doctorVersion = version.Version

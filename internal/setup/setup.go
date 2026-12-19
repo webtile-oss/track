@@ -553,7 +553,6 @@ func Run(ctx context.Context, opts Options, env Env, stdout, stderr io.Writer) i
 	failures := countSetupState(plans, setupFailed)
 	ucPlan := planUpdateCheck(env, updateCheckRequest{
 		value: opts.UpdateCheck,
-		yes:   opts.Yes,
 		undo:  opts.Undo,
 		dry:   opts.DryRun,
 	}, stdout)
@@ -603,19 +602,16 @@ func runUndo(ctx context.Context, opts Options, env Env, command string, plans [
 }
 
 // runInstall confirms and applies the add and update plans. Without --yes it asks once about the MCP server and,
-// when --hooks was not given, once about the silent hooks. It then asks about the update check when it is unset.
+// when --hooks was not given, once about the silent hooks.
 func runInstall(ctx context.Context, opts Options, run setupRun, tools []setupTool, skippedTools map[string]bool, plans []setupPlan, ucPlan updateCheckPlan, failures int, stdout, stderr io.Writer) int {
 	if countSetupState(plans, setupChange) == 0 {
-		return runNoChangeInstall(run.env, ucPlan, plans, failures, stdout, stderr)
+		return runNoChangeInstall(ucPlan, plans, failures, stdout)
 	}
 
 	var reader *bufio.Reader
 	if !opts.Yes {
 		tty, err := run.env.openTerminal()
 		if err != nil {
-			if ucPlan.action == updateCheckAsk {
-				_, _ = fmt.Fprintln(stdout, updateCheckNoTerminalLine)
-			}
 			hint := setupNoTerminalHint(run.command, false, opts.Harness, opts.Skill, run.env.goos())
 			if ucPlan.written {
 				_, _ = fmt.Fprintf(stdout, "No terminal to answer on, so no tools were changed. %s\n", hint)
@@ -643,27 +639,12 @@ func runInstall(ctx context.Context, opts Options, run setupRun, tools []setupTo
 	}
 
 	failures += applySetupPlans(ctx, plans, false, stdout, stderr)
-	if ucPlan.action == updateCheckAsk && askAndWriteUpdateCheck(ucPlan, reader, stdout, stderr) {
-		failures++
-	}
 	return finishSetup(stdout, plans, false, failures)
 }
 
-// runNoChangeInstall handles an install run whose plans all already match: only the update-check question remains.
-func runNoChangeInstall(env Env, ucPlan updateCheckPlan, plans []setupPlan, failures int, stdout, stderr io.Writer) int {
-	switch {
-	case ucPlan.action == updateCheckAsk:
-		tty, err := env.openTerminal()
-		if err != nil {
-			_, _ = fmt.Fprintln(stdout, updateCheckNoTerminalLine)
-			_, _ = fmt.Fprintln(stdout, "nothing to change")
-			break
-		}
-		defer func() { _ = tty.Close() }()
-		if askAndWriteUpdateCheck(ucPlan, bufio.NewReader(tty), stdout, stderr) {
-			failures++
-		}
-	case !ucPlan.written:
+// runNoChangeInstall handles an install run whose plans all already match.
+func runNoChangeInstall(ucPlan updateCheckPlan, plans []setupPlan, failures int, stdout io.Writer) int {
+	if !ucPlan.written {
 		_, _ = fmt.Fprintln(stdout, "nothing to change")
 	}
 	return finishSetup(stdout, plans, false, failures)

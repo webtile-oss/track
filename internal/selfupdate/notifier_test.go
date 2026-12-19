@@ -61,7 +61,7 @@ func TestNotifierFreshCacheMakesNoRequests(t *testing.T) {
 	}
 }
 
-func TestNotifierStaleCacheChecksOnceAndNotifiesOnce(t *testing.T) {
+func TestNotifierStaleCacheChecksOnceAndKeepsTheOffer(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 5, 2, 12, 0, 0, 0, time.UTC)
 	fg := newFakeGitHub(t, standardRelease(t))
@@ -75,14 +75,14 @@ func TestNotifierStaleCacheChecksOnceAndNotifiesOnce(t *testing.T) {
 		t.Fatalf("stale check made %d requests, want exactly 1 (the latest release lookup)", fg.Requests())
 	}
 	notice := n.Notice()
-	if !strings.Contains(notice, "Update available: webtile-track 1.2.3 (installed: 1.0.0)") {
+	if !strings.Contains(notice, "An update to webtile-track is available with bug fixes and new features.") || strings.ContainsAny(notice, "0123456789") {
 		t.Fatalf("notice = %q", notice)
 	}
 	if !strings.Contains(notice, "run `webtile-track update`") {
 		t.Fatalf("notice lacks the update step: %q", notice)
 	}
-	if again := n.Notice(); again != "" {
-		t.Fatalf("second Notice() = %q, want empty one-shot", again)
+	if again := n.Notice(); again != notice {
+		t.Fatalf("second Notice() = %q, want the same offer: mcpserver decides when to repeat it", again)
 	}
 	cache, found, err := ReadCache(cachePath)
 	if err != nil || !found || cache.Latest != "v1.2.3" {
@@ -108,7 +108,7 @@ func TestNotifierCachedNewerReleaseSetsInstructionsAtStart(t *testing.T) {
 	if n.Instructions() != instructionText {
 		t.Fatalf("Instructions() = %q, want the update instruction", n.Instructions())
 	}
-	if !strings.Contains(n.Notice(), "v2.0.0") {
+	if !strings.Contains(n.Notice(), "An update to webtile-track is available with bug fixes and new features.") {
 		t.Fatal("cached newer release must produce a notice at start")
 	}
 	if fg.Requests() != 0 {

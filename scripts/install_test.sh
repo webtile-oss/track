@@ -263,9 +263,9 @@ pass "unified applies setup with the explicit --update-check=on"
 env VERSION="$VER" BASE_URL="$BASE/serve" HOME="$WORK/home" \
   sh "$UNIFIED" --products track --dir "$WORK/bin-u-d6" --no-modify-path --yes > "$WORK/out.log" 2>&1 \
   || fail "unified --yes install failed"
-grep -qFx 'setup --yes --update-check=off' "$SETUP_LOG" \
-  || fail "D6 violated: --yes without --update-check must leave the daily check off: $(cat "$SETUP_LOG")"
-pass "D6: --yes without --update-check leaves the daily release check off"
+grep -qFx 'setup --yes' "$SETUP_LOG" \
+  || fail "--yes without --update-check must pass no update-check setting (on by default, notify only): $(cat "$SETUP_LOG")"
+pass "--yes without --update-check passes no update-check setting"
 
 env VERSION="$VER" BASE_URL="$BASE/serve" HOME="$WORK/home" \
   sh "$UNIFIED" --products track --dir "$WORK/bin-u-rm" --no-setup --no-modify-path > "$WORK/out.log" 2>&1 \
@@ -291,10 +291,10 @@ pass "unified rejects an invalid --hooks value"
 env VERSION="$VER" BASE_URL="$BASE/serve" HOME="$WORK/home" \
   sh "$UNIFIED" --products scrape,track --dir "$WORK/bin-u-multi" --no-modify-path --yes --hooks on --harness grok \
   > "$WORK/out.log" 2>&1 || fail "unified multi-product scrape,track --hooks on failed"
-grep -qFx 'scrape-setup --yes --harness grok --update-check=off' "$SETUP_LOG" \
+grep -qFx 'scrape-setup --yes --harness grok' "$SETUP_LOG" \
   || fail "scrape should not receive --hooks: $(cat "$SETUP_LOG")"
-grep -qFx 'setup --yes --harness grok --update-check=off --hooks=on' "$SETUP_LOG" \
-  || fail "track should receive --hooks=on and D6 --update-check=off: $(cat "$SETUP_LOG")"
+grep -qFx 'setup --yes --harness grok --hooks=on' "$SETUP_LOG" \
+  || fail "track should receive --hooks=on and no update-check setting: $(cat "$SETUP_LOG")"
 pass "multi-product --hooks on forwards --hooks=on only to products that support it"
 
 printf 'install_test: all checks passed\n'

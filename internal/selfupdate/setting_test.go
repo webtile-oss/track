@@ -17,7 +17,7 @@ func TestEnvVarMatchesConfigVariable(t *testing.T) {
 	}
 }
 
-func TestResolveDefaultsOffAndHonoursEnvironment(t *testing.T) {
+func TestResolveDefaultsOnAndHonoursEnvironment(t *testing.T) {
 	t.Parallel()
 	path := SettingPathIn(t.TempDir())
 
@@ -25,8 +25,8 @@ func TestResolveDefaultsOffAndHonoursEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve default: %v", err)
 	}
-	if got.On || got.Source != SourceDefault {
-		t.Fatalf("default setting = %+v, want off with SourceDefault (opt-in, off by default)", got)
+	if !got.On || got.Source != SourceDefault {
+		t.Fatalf("default setting = %+v, want on with SourceDefault (on by default, notify only)", got)
 	}
 
 	if err := Write(path, true); err != nil {

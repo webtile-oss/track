@@ -3,7 +3,7 @@
   "name": "io.github.webtile-oss/track",
   "title": "Webtile Track",
   "description": "Single-binary codebase bug-pattern memory and native MCP server.",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "websiteUrl": "https://webtile.sh/track/",
   "repository": {
     "url": "https://github.com/webtile-oss/track",

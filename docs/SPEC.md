@@ -163,7 +163,7 @@ Subcommands: `mcp`, `serve`, `stop`, `status`, `doctor [--json]`, `hook`, `looku
 
 Every command that accepts `--json` and fails after its flags were parsed (including a daemon that cannot be reached and an invalid `WEBTILE_TRACK_*` setting) writes one object `{"success":false,"code":"<CODE>","error":"<message>"}` to stdout, besides the stderr line and the exit code. `version` prints `webtile-track <version> (commit <sha>, built <date>, <go version>, <os>/<arch>)`.
 
-On Windows, git cannot start in a working directory of 248 characters or more. `mine` and `precheck --git-diff` then use the directory's 8.3 short form when Windows has one, and otherwise fail with `INVALID_REQUEST` and a message that names the path length and suggests a shorter path (for example with `subst`).
+On Windows, git cannot start in a working directory of 248 characters or more. `mine` and `precheck --git-diff` then use the directory's 8.3 short form when Windows has one, and otherwise fail with `INVALID_REQUEST` and a message that names the path length and suggests a shorter path (for example with `subst`). The short form only lets git start: Git for Windows still needs long-path support (`core.longpaths` and Windows long paths enabled) to work inside such a repository, and otherwise reports `fatal: Unable to read current working dir`, which Track passes on.
 
 ---
 

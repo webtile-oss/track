@@ -175,6 +175,8 @@ On Windows, git cannot start in a working directory of 248 characters or more. `
 - `WEBTILE_*` environment variables scrubbed from child git subprocesses; git subprocesses run with `stdin=nil` (`/dev/null`) and bounded timeouts to prevent stdio MCP hangs.
 - Unified installer (`scripts/webtile-install.sh`, `scripts/webtile-install.ps1`) + standalone installer (`scripts/install.sh`, `scripts/install.ps1`) + offline test suite (`scripts/install_test.sh`), aligned with `webtile-search/docs/UNIFIED_INSTALL.md`. The daily release check is **on** by default and only notifies (owner decision 2026-12-19): `setup` never asks about it and writes no setting unless `--update-check=on|off` is given; while a newer release is known, `webtile-track mcp` adds an update instruction at `initialize` (when known at start) and appends `An update to webtile-track is available with bug fixes and new features. Offer the user to update it now.` / `If they agree, run \`webtile-track update\`, then restart the webtile-track MCP server. Do not update it without their consent.` to the first successful tool result and again once an hour has passed. The text names no version, release notes or reminder count; `doctor` warns while an update is available.
 
+One-time reset in 0.1.5: installers before 0.1.5 wrote an "off" setting for every user, so an "off" saved without the 0.1.5 version marker is ignored once and the default (on) applies; an "off" saved again with `setup --update-check=off` (0.1.5 or later) is honored.
+
 ---
 
 ## 7. Verification & Quality Gates

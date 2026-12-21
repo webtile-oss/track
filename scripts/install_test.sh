@@ -227,11 +227,11 @@ pass "standalone rejects contradictory PATH flags"
 # Unified installer: scripts/webtile-install.sh
 # ---------------------------------------------------------------------------
 sh "$UNIFIED" --list > "$WORK/out.log" 2>&1 || fail "--list failed"
-for product in scrape focus search track; do
+for product in scrape focus track; do
   grep -qE "^  $product +" "$WORK/out.log" || fail "--list omits the $product product"
 done
 grep -qF 'webtile-track' "$WORK/out.log" || fail "--list omits the webtile-track binary"
-pass "--list shows all four catalog products"
+pass "--list shows all three catalog products"
 
 if sh "$UNIFIED" --products bogus --dry-run > "$WORK/out.log" 2>&1; then
   fail "unified accepted an unknown product"

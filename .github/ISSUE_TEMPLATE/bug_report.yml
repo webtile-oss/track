@@ -1,0 +1,29 @@
+name: Bug report
+description: Report a reproducible bug in webtile-track.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do not report security vulnerabilities here. Use GitHub Private Vulnerability Reporting or email `hello@webtile.sh` (see `SECURITY.md`).
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal command, MCP call, or hook input that reproduces the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Output of `webtile-track version` and `webtile-track doctor --json` (remove any sensitive paths first), plus OS and agent harness if relevant.
+      render: text
+    validations:
+      required: true

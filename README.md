@@ -1,6 +1,12 @@
-# Webtile Track
+<a href="https://webtile.sh/track/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/webtile-oss/track/main/assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/webtile-oss/track/main/assets/banner-light.svg">
+    <img alt="Webtile Track: local bug-pattern memory that keeps agents from repeating solved mistakes." src="https://raw.githubusercontent.com/webtile-oss/track/main/assets/banner-light.svg" width="100%">
+  </picture>
+</a>
 
-Webtile Track is a local-first codebase bug-pattern memory and native MCP server (`webtile-track mcp`) backed by a shared local daemon. It stores compact Pattern Cards—failure signatures, root causes, dead ends that failed, fix patterns, verification commands, and blast radius—in a single static Go binary (`CGO_ENABLED=0`) with embedded pure-Go SQLite and contentless FTS5.
+Webtile Track is a local-first codebase bug-pattern memory and native MCP server (`webtile-track mcp`) backed by a shared local daemon. It stores compact Pattern Cards (failure signatures, root causes, dead ends that failed, fix patterns, verification commands, and blast radius) in a single static Go binary (`CGO_ENABLED=0`) with embedded pure-Go SQLite and contentless FTS5.
 
 Multiple agent sessions, hooks, and subagents share one warm daemon on your machine so debugging knowledge persists across sessions and git worktrees without writing files into your repository. The core capture, fingerprinting, mining, freshness, and tiered retrieval pipeline runs deterministically with zero LLM inference or API keys; calling agents optionally enrich cards through `record` after confirming a fix.
 
@@ -8,7 +14,7 @@ Multiple agent sessions, hooks, and subagents share one warm daemon on your mach
 
 All Webtile products share one unified installer.
 
-macOS and Linux (interactive menu lets you pick `scrape`, `focus`, `search`, `track`, or `all`):
+macOS and Linux (interactive menu lets you pick `scrape`, `focus`, `track`, or `all`):
 
 ```sh
 curl -fsSL https://webtile.sh/install | sh
@@ -75,7 +81,14 @@ Installer options: `PRODUCTS`, `VERSION`, `VERSION_TRACK`, `INSTALL_DIR`, `BASE_
 webtile-track setup
 ```
 
-Setup registers the product-scoped `webtile-track` MCP server, its `SKILL.md` (mode `0644`), and optional silent-unless-hit hooks at user scope in Claude Code, Antigravity (`agy`), Codex CLI, Grok Build / Cursor (`grok` CLI with `~/.cursor/mcp.json` fallback), Pi, and opencode without overwriting sibling Webtile tools (`webtile-scrape`, `webtile-focus`, `webtile-search`). Planning, `doctor`, and no-op `--undo` scan harness configuration files read-only without spawning harness CLIs or daemons. On macOS, `setup` registers the stable absolute binary path (keeping symlinks such as Homebrew's) so desktop-launched agents work without a shell `PATH`. For Codex CLI, `setup` respects `CODEX_HOME`, adds `env_vars` (`XDG_RUNTIME_DIR`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`) through symlinked `config.toml`, preserves hook array indices in `hooks.json`, and warns on `--undo` if removing hooks shifts subsequent `[hooks.state]` indices. For Pi, `--hooks on` installs a managed `$PI_CODING_AGENT_DIR/extensions/webtile-track.ts` extension (removed by `--undo`) and `--pi-exposure` updates existing entries cleanly. Use `--harness claude,agy,codex,grok,pi,opencode` (`antigravity` and `cursor` aliases are also accepted) to limit targets, `--hooks on|off` to control hook wiring, `--dry-run` to preview, `--yes` to accept without prompting, and `--undo` to remove what setup added.
+Setup registers the product-scoped `webtile-track` MCP server, its `SKILL.md` (mode `0644`), and optional silent-unless-hit hooks at user scope without overwriting sibling Webtile tools (`webtile-scrape`, `webtile-focus`).
+
+- **Supported harnesses:** Claude Code, Antigravity (`agy`), Codex CLI, Grok Build / Cursor (`grok` CLI with `~/.cursor/mcp.json` fallback), Pi, and opencode.
+- **Read-only scanning:** Planning, `doctor`, and no-op `--undo` scan harness configuration files read-only without spawning harness CLIs or daemons.
+- **macOS:** Registers the stable absolute binary path (keeping symlinks such as Homebrew's) so desktop-launched agents work without a shell `PATH`.
+- **Codex CLI:** Respects `CODEX_HOME`, adds `env_vars` (`XDG_RUNTIME_DIR`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`) through symlinked `config.toml`, preserves hook array indices in `hooks.json`, and warns on `--undo` if removing hooks shifts subsequent `[hooks.state]` indices.
+- **Pi:** `--hooks on` installs a managed `$PI_CODING_AGENT_DIR/extensions/webtile-track.ts` extension (removed by `--undo`), and `--pi-exposure` updates existing entries cleanly.
+- **Flags:** `--harness claude,agy,codex,grok,pi,opencode` (`antigravity` and `cursor` aliases are also accepted) limits targets, `--hooks on|off` controls hook wiring, `--dry-run` previews changes, `--yes` accepts without prompting, and `--undo` removes what setup added.
 
 <details>
 <summary>Register by hand</summary>
@@ -106,7 +119,7 @@ The MCP server is named `webtile-track` (title `Webtile Track`) and exposes five
 
 | Tool | Key Inputs | Returns |
 | --- | --- | --- |
-| `lookup` | `workspace`, `error_output`, `diag_code`, `query`, `files`, `symbols`, `limit`, `include_stale` | Lookup `status` (`found` or `none`), 1–3 ranked compact Pattern Cards, match reasons, and freshness state (`fresh`, `drifted`, `stale`). Store/daemon failures return typed error envelopes (`STORE_UNAVAILABLE`, `DAEMON_UNAVAILABLE`). |
+| `lookup` | `workspace`, `error_output`, `diag_code`, `query`, `files`, `symbols`, `limit`, `include_stale` | Lookup `status` (`found` or `none`), 1–3 ranked compact Pattern Cards, match reasons, and freshness state (`fresh`, `drifted`, `stale`). Store/daemon failures return typed error envelopes (`STORE_UNAVAILABLE`, `DAEMON_UNAVAILABLE`), which represent an `unknown` verdict (distinct from `none`). |
 | `record` | `workspace`, `title`, `error_output`, `error_pattern`, `diag_code`, `category`, `files`, `symbols`, `root_cause`, `dead_ends`, `fix_pattern`, `verify_repro`, `verify_confirm`, `blast_radius`, `fix_commit`, `inducing_commit`, `patch_id`, `supersedes` | Stored or deduplicated card ID, tier (`verified` or `draft`), and whether secret scrubbing or injection quarantine triggered. |
 | `feedback` | `workspace`, `card_id`, `result` (`worked`, `failed`, `stale`, `did_not_apply`), `note` | Updated `worked_count`, `failed_count`, smoothed Wilson trust score, and freshness state. |
 | `inspect` | `workspace`, `mode` (`card`, `drafts`, `stats`, `quarantine`), `id`, `limit` | Full provenance and outcome history for one card, unrefined auto-captured drafts, store statistics, or sanitized quarantined entries (`advisory: true`, `executed_by_server: false`). |
@@ -154,7 +167,7 @@ Silent-unless-hit hook behavior:
 
 ## Measured performance and evaluation
 
-Measured in-house on `go1.27.4 linux/amd64` (20 CPUs, commit `25b3151`) via `WEBTILE_TRACK_EVAL_SCALE=10000 ./bin/webtile-track eval --workspace .`, `go test ./internal/eval -run TestCrashKillLoop -count=1`, and `/proc/<pid>/status` on a live daemon:
+Measured in-house on `go1.27.4 linux/amd64` (20 CPUs, pre-v0.1.2 commit `25b3151`) via `WEBTILE_TRACK_EVAL_SCALE=10000 ./bin/webtile-track eval --workspace .`, `go test ./internal/eval -run TestCrashKillLoop -count=1`, and `/proc/<pid>/status` on a live daemon:
 
 | Metric | Workload & Method | Measured Value |
 | --- | --- | --- |
@@ -172,7 +185,7 @@ Measured in-house on `go1.27.4 linux/amd64` (20 CPUs, commit `25b3151`) via `WEB
 | SQLite DB size (1,000 / 10,000 cards) | `page_count * page_size` with `contentless_delete=1` FTS5 | `3.20 MiB` (1k); `29.9 MiB` (10k); process RSS `30.7 MiB` |
 | Integrity & `SIGKILL` crash recovery | 300-card rebuild + reopen (`eval`), plus 3 real `SIGKILL` kills during writes (`TestCrashKillLoop`) | `300/300` (`1.000`) post-rebuild; `120/120` committed cards intact after 3 kills |
 
-Cold `webtile-track mcp` stdio initialize latency (`sh scripts/bench-mcp-init.sh 15`): median `31.45 ms`, p90 `32.44 ms`, min `30.47 ms`, max `32.79 ms` over `n = 15` samples. The workload writes one JSON-RPC `initialize` request to `webtile-track mcp` stdin, and a sample ends when the first stdout line arrives. Each sample starts with no daemon running and with fresh `HOME` and `XDG_*` directories, so the time includes the detached daemon start. The p90 is the nearest-rank value. The stripped binary is built with `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w"` and is `16,634,016` bytes (`15.86 MiB`). Machine: Intel Core i5-13500 (13th Gen, 20 logical CPUs), Nobara Linux 44, kernel `7.3.6`, `go1.27.4 linux/amd64`, commit `a512db3`.
+Cold `webtile-track mcp` stdio initialize latency (`sh scripts/bench-mcp-init.sh 15`), measured pre-v0.1.2 at commit `a512db3` (before lazy daemon startup was introduced in v0.1.2): median `31.45 ms`, p90 `32.44 ms`, min `30.47 ms`, max `32.79 ms` over `n = 15` samples. The workload writes one JSON-RPC `initialize` request to `webtile-track mcp` stdin, and a sample ends when the first stdout line arrives. Each sample started with no daemon running and with fresh `HOME` and `XDG_*` directories, so those pre-v0.1.2 figures include detached daemon startup; v0.1.2 and later defer daemon connection to the first `tools/call`. The p90 is the nearest-rank value. The stripped binary built at `a512db3` with `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w"` was `16,634,016` bytes (`15.86 MiB`). Machine: Intel Core i5-13500 (13th Gen, 20 logical CPUs), Nobara Linux 44, kernel `7.3.6`, `go1.27.4 linux/amd64`.
 
 Microsecond latencies vary across runs with CPU frequency scaling and filesystem cache state. Reproduce these measurements on your machine with:
 
@@ -192,7 +205,7 @@ agent, hook, or CLI
                                     ▼
                          webtile-track serve (1 shared daemon)
                            ├─ LRU per-repo store pool (single-flight open + draining lease tracking)
-                           ├─ Episode tracker (fail -> edit -> pass, flaky-run guard L7)
+                           ├─ Episode tracker (fail -> edit -> pass, flaky-run guard)
                            ├─ Signature extractor + AST fix classifier + git/session miners
                            ├─ Safety layer (secret scrubber + 7 injection detectors + caps)
                            └─ Pure-Go SQLite WAL + contentless FTS5 per repo (<userDataDir>/webtile/track/repos/)
@@ -200,6 +213,7 @@ agent, hook, or CLI
 
 ## Security and contributing
 
+- Website: [webtile.sh](https://webtile.sh) · [webtile.sh/track](https://webtile.sh/track/)
 - Security model and vulnerability reporting: [`SECURITY.md`](SECURITY.md)
 - Development workflow and MIT licensing policy: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - Detailed design specification: [`docs/SPEC.md`](docs/SPEC.md)

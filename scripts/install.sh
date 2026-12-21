@@ -2,7 +2,7 @@
 # Install the webtile-track binary from a GitHub release, verifying its SHA-256 checksum first,
 # then connect it to coding agents on this machine with "webtile-track setup".
 #
-# For installing multiple Webtile products together (scrape, focus, search, track), use the unified installer:
+# For installing multiple Webtile products together (scrape, focus, track), use the unified installer:
 #   curl -fsSL https://webtile.sh/install | sh
 #   curl -fsSL https://webtile.sh/install | sh -s -- --products track --yes
 #

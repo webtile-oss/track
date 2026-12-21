@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/webtile-oss/track/security/advisories/new
+    about: Please report security issues privately via GitHub Security Advisories or hello@webtile.sh.
+  - name: Documentation
+    url: https://webtile.sh/track/
+    about: Product overview and installation instructions.

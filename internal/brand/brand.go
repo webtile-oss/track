@@ -1,5 +1,5 @@
 // Package brand defines the Webtile brand identity, standalone Webtile Track product metadata,
-// and the unified 4-product Webtile catalog shared with installers and agent setup.
+// and the unified 3-product Webtile catalog shared with installers and agent setup.
 package brand
 
 import (
@@ -72,18 +72,6 @@ var ProductFocus = Product{
 	Summary:     "Single-binary LSP code intelligence and native MCP server.",
 }
 
-// ProductSearch describes Webtile Search in the unified Webtile catalog.
-var ProductSearch = Product{
-	ID:          "search",
-	Name:        "Search",
-	Title:       "Webtile Search",
-	Binary:      "webtile-search",
-	Repo:        "webtile-oss/search",
-	SiteURL:     "https://webtile.sh/search/",
-	DefaultPort: 4244,
-	Summary:     "Single-binary web and vertical search engine and native MCP server.",
-}
-
 // ProductTrack is the standalone product implemented by this repository.
 var ProductTrack = Product{
 	ID:          "track",
@@ -103,7 +91,7 @@ func Products() []Product {
 
 // Catalog returns a fresh copy of the full Webtile product catalog used by unified install guidance.
 func Catalog() []Product {
-	return []Product{ProductScrape, ProductFocus, ProductSearch, ProductTrack}
+	return []Product{ProductScrape, ProductFocus, ProductTrack}
 }
 
 // MCPServerName returns the canonical MCP server implementation name and harness registration key ("webtile-track").

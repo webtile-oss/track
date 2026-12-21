@@ -7,8 +7,8 @@ import (
 
 func TestCatalogAndIdentity(t *testing.T) {
 	cat := Catalog()
-	if len(cat) != 4 {
-		t.Fatalf("expected 4 catalog products, got %d", len(cat))
+	if len(cat) != 3 {
+		t.Fatalf("expected 3 catalog products, got %d", len(cat))
 	}
 	seenPorts := map[int]string{}
 	for _, p := range cat {

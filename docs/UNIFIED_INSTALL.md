@@ -13,7 +13,7 @@ Each repository also keeps its own standalone installer (`scripts/install.sh` an
 
 When run in a terminal without `--products` (`-Products`):
 
-1. The installer reads from the controlling terminal (`/dev/tty` on POSIX, interactive console on Windows) and displays the numbered product catalog (`scrape`, `focus`, `search`, `track`) plus `all`.
+1. The installer reads from the controlling terminal (`/dev/tty` on POSIX, interactive console on Windows) and displays the numbered product catalog (`scrape`, `focus`, `track`) plus `all`.
 2. The user selects one or more products by number, product ID (`track`, `focus,track`), or `all`.
 3. Each selected release archive is downloaded over HTTPS and verified against its unique SHA-256 entry in `checksums.txt` before extraction.
 4. `PATH` is updated at most once after all selected binaries are installed into `INSTALL_DIR` (`~/.local/bin` on POSIX, `%LOCALAPPDATA%\Programs\webtile` on Windows).
@@ -66,7 +66,6 @@ The unified installers match [`catalog.json`](../catalog.json) and `brand.Catalo
 
 - `scrape` (`webtile-scrape`, `webtile-oss/scrape`, default TCP port `4242`)
 - `focus` (`webtile-focus`, `webtile-oss/focus`, default TCP port `4243`)
-- `search` (`webtile-search`, `webtile-oss/search`, default TCP port `4244`)
 - `track` (`webtile-track`, `webtile-oss/track`, default TCP port `4245`)
 
 ---

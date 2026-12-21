@@ -32,7 +32,7 @@ Use the MCP tools of the `webtile-track` server when connected. Otherwise run th
 - `record`: after a fix is verified, meaning the failing command now passes. Save the cause and the approach, not the transcript. Fill `title`, `error_pattern` or `error_output`, `files`, `root_cause`, `dead_ends` (attempts that failed), `fix_pattern`, and `verify_repro` / `verify_confirm` when known. Keep fields short; server caps apply.
   - Set `supersedes` to the old card ID when a saved card was wrong.
   - Do not record guesses or an unconfirmed fix.
-- `feedback`: after you used a card. Pass `card_id` and `result` (exact enum: `"worked"`, `"failed"`, `"stale"`, or `"did_not_apply"` — parameter name is `result`, not `outcome`), plus optional `note` and `run_ref`. Send one result per card per use.
+- `feedback`: after you used a card. Pass `card_id` and `result` (exact enum: `"worked"`, `"failed"`, `"stale"`, or `"did_not_apply"`; parameter name is `result`, not `outcome`), plus optional `note` and `run_ref`. Send one result per card per use.
 - `inspect`: read one card by `id`, list unrefined drafts (`mode: "drafts"`), or view `mode: "stats"` and `mode: "quarantine"`. Check provenance before trusting an old card.
 
 ## Typical flow

@@ -25,16 +25,6 @@
       "summary": "Single-binary LSP code intelligence and native MCP server."
     },
     {
-      "id": "search",
-      "name": "Search",
-      "title": "Webtile Search",
-      "binary": "webtile-search",
-      "repo": "webtile-oss/search",
-      "site_url": "https://webtile.sh/search/",
-      "default_port": 4244,
-      "summary": "Single-binary web and vertical search engine and native MCP server."
-    },
-    {
       "id": "track",
       "name": "Track",
       "title": "Webtile Track",

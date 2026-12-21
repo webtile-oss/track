@@ -37,7 +37,7 @@ Thank you for contributing to `webtile-track` (part of [Webtile](https://webtile
 Set a scratch `TMPDIR` / `GOTMPDIR` before running checks:
 
 ```sh
-export TMPDIR=~/.local/state/pi/tmp/webtile-track
+export TMPDIR=$(mktemp -d)
 export GOTMPDIR=$TMPDIR
 mkdir -p "$TMPDIR"
 

@@ -1,4 +1,4 @@
-# Webtile Track (`webtile-track`) — Product & Architecture Specification (v0.1)
+# Webtile Track (`webtile-track`): Product & Architecture Specification (v0.1)
 
 ## 1. Purpose, Product Promise, and Suite Boundaries
 
@@ -10,7 +10,7 @@ Webtile Track is a local-first, single-binary (`CGO_ENABLED=0` Go) codebase bug-
 - **Optional calling-agent semantic enrichment:** When a coding agent verifies a fix, a single `record` MCP tool call lets the active agent (which already holds the diagnosis in context) enrich the deterministic skeleton with causal `rootCause`, mental `deadEnds`, and generalized `fixPattern` at zero extra API-key cost.
 - **Silent unless useful:** Hooks emit zero bytes on miss. Retrieval enforces a strict per-card IDF-mass relevance cutoff (`found` vs `none`) and surfaces store/daemon failures explicitly through typed error envelopes (`STORE_UNAVAILABLE`, `DAEMON_UNAVAILABLE`) so irrelevant cards never pollute agent context.
 - **Zero repository pollution by default:** SQLite stores live under `<userDataDir>/webtile/track/repos/<repo-id>.db` keyed by canonical git common-dir (so all git worktrees share one store). Teams opt in to sharing via explicit JSONL export/import.
-- **Unified Webtile suite citizen:** Shares the single Webtile installer (`https://webtile.sh/install`), `catalog.json` (`scrape` :4242, `focus` :4243, `search` :4244, `track` :4245), `setup`/`setup --undo` harness wiring, `0600` Unix-socket + loopback daemon conventions, and MIT licensing.
+- **Unified Webtile suite citizen:** Shares the single Webtile installer (`https://webtile.sh/install`), `catalog.json` (`scrape` :4242, `focus` :4243, `track` :4245), `setup`/`setup --undo` harness wiring, `0600` Unix-socket + loopback daemon conventions, and MIT licensing.
 
 ### 1.2 Explicit Non-Goals (v0.1)
 
@@ -62,23 +62,23 @@ Every retrieved card is returned inside an explicit untrusted-data framing contr
 
 ### 3.1 Signature Extraction (`internal/signature`)
 
-1. **Structured-diagnostic-first (S1):** Parse `go test -json`, `rustc --message-format=json`, SARIF (`ruleId` + `partialFingerprints`), TypeScript/Go compiler error lines before falling back to unstructured text.
-2. **Pass/fail log differencing (S5):** When a previous passing log for the same command exists in the session episode buffer, subtract masked lines seen in the passing run before fingerprinting.
-3. **Sentry/Socorro layered stack grouping (S2–S3) + `maruel/panicparse/v2` (S4):** Parse Go panics and `-race` output cleanly; filter configurable irrelevant/runtime/stdlib frames; mask volatile paths, line numbers, timestamps, hex addresses, UUIDs, goroutine/PIDs; emit both `fp_app` and `fp_all` under `algo_version = 1`.
-4. **Go source-derived error templates (S6):** For Go repos, parse `fmt.Errorf`, `errors.New`, `panic`, and `slog`/`log` string templates via stdlib `go/parser` to map runtime output back to its exact raise site and symbol.
-5. **Code-aware tokenizer (R2):** Expand camelCase, snake_case, dotted identifiers, and file paths into normalized search tokens alongside the original tokens before FTS5 insert and query.
+1. **Structured-diagnostic-first:** Parse `go test -json`, `rustc --message-format=json`, SARIF (`ruleId` + `partialFingerprints`), TypeScript/Go compiler error lines before falling back to unstructured text.
+2. **Pass/fail log differencing:** When a previous passing log for the same command exists in the session episode buffer, subtract masked lines seen in the passing run before fingerprinting.
+3. **Sentry/Socorro layered stack grouping + `maruel/panicparse/v2`:** Parse Go panics and `-race` output cleanly; filter configurable irrelevant/runtime/stdlib frames; mask volatile paths, line numbers, timestamps, hex addresses, UUIDs, goroutine/PIDs; emit both `fp_app` and `fp_all` under `algo_version = 1`.
+4. **Go source-derived error templates:** For Go repos, parse `fmt.Errorf`, `errors.New`, `panic`, and `slog`/`log` string templates via stdlib `go/parser` to map runtime output back to its exact raise site and symbol.
+5. **Code-aware tokenizer:** Expand camelCase, snake_case, dotted identifiers, and file paths into normalized search tokens alongside the original tokens before FTS5 insert and query.
 
 ### 3.2 Fix Classification & Noise Filtering (`internal/classifier`)
 
-1. **Tool-provided fixes (F2):** Capture `go/analysis` `SuggestedFixes` and `rustc` `suggested_replacement` verbatim as highest-trust `fix_pattern`.
-2. **Fix-template classifier (F1):** Match Go before/after AST diffs via stdlib `go/parser` + `go/ast` against a fixed catalog (`nil_check_added`, `bounds_check_added`, `error_check_added`, `defer_cleanup_added`, `comparison_op_changed`, `boolean_op_changed`, `literal_changed`, `callee_or_args_changed`, `context_check_added`, `lock_guard_added`), with lightweight diff heuristics for non-Go files.
-3. **Production/test split & noise removal (F7, G3, G4):** Drop whitespace-only, comment-only, and pure rename hunks; route `*_test.*` / `test_*` / `*.spec.*` hunks to `verify` and production hunks to `fix_pattern`; compute canonical `patch_id` (`git patch-id --stable` equivalent).
+1. **Tool-provided fixes:** Capture `go/analysis` `SuggestedFixes` and `rustc` `suggested_replacement` verbatim as highest-trust `fix_pattern`.
+2. **Fix-template classifier:** Match Go before/after AST diffs via stdlib `go/parser` + `go/ast` against a fixed catalog (`nil_check_added`, `bounds_check_added`, `error_check_added`, `defer_cleanup_added`, `comparison_op_changed`, `boolean_op_changed`, `literal_changed`, `callee_or_args_changed`, `context_check_added`, `lock_guard_added`), with lightweight diff heuristics for non-Go files.
+3. **Production/test split & noise removal:** Drop whitespace-only, comment-only, and pure rename hunks; route `*_test.*` / `test_*` / `*.spec.*` hunks to `verify` and production hunks to `fix_pattern`; compute canonical `patch_id` (`git patch-id --stable` equivalent).
 
 ### 3.3 Live Episode Tracking & Grounded `record` (`internal/engine`)
 
 - `PostToolUse` on failing shell/test commands opens or updates a SQLite-persisted session episode `(repoID, sessionID, command, fp_app, fp_all, rawError, touchedFiles, fileBaselines)` that survives daemon restarts and `--standalone` hooks.
 - `PreToolUse` / `PostToolUse` on file edits captures pre-edit baselines, attaches edited files, and tracks reverted/undone hunks within the episode as deterministic `dead_ends`.
-- When the same command transitions fail -> pass **with at least one real non-comment, non-whitespace code diff** (flaky-run guard L7; no-ops, comment-only changes, pure reverts, and doc-only edits leave no draft), the daemon saves a `draft` card (deduped by `patch_id`/`fp_app`) and returns a single compact nudge encouraging the agent to call `record` with causal `root_cause` and `dead_ends`.
+- When the same command transitions fail -> pass **with at least one real non-comment, non-whitespace code diff** (flaky-run guard; no-ops, comment-only changes, pure reverts, and doc-only edits leave no draft), the daemon saves a `draft` card (deduped by `patch_id`/`fp_app`) and returns a single compact nudge encouraging the agent to call `record` with causal `root_cause` and `dead_ends`.
 - `record` runs the **Programmatic Grounding Gate**:
   1. Scrubs secrets (API keys, bearer tokens, PEM blocks, URL credentials, high-entropy strings; preserves standard exception class names such as `KeyError`) via `internal/safety`.
   2. Screens hardened cross-field prompt-injection heuristics (delimiter breakouts, homoglyph folding, line-continuation collapsing, subshell fetch patterns, base64 payloads); suspicious payloads are quarantined rather than indexed into active recall, and `<`/`>`/`&` are escaped in CLI precheck and MCP JSON text.
@@ -88,7 +88,7 @@ Every retrieved card is returned inside an explicit untrusted-data framing contr
 
 ### 3.4 Cold-Start Deterministic Miners (`internal/miner`)
 
-- **`mine --git`:** Scans `git log` for fix commits (`fix:`, `bug:`, `Fixes #`), extracts explicit inducing-commit references (`Fixes: <sha>`, `"regression from"`, G1), detects `Revert "..."` -> subsequent fix pairs as deterministic `dead_ends`, computes production/test split (G3) and `patch_id` (G4), and builds the file co-change coupling table with `code-maat` thresholds (min 5 revisions, min 30% coupling, ignore changesets > 30 files, G5). Stored as tier `"mined"`.
+- **`mine --git`:** Scans `git log` for fix commits (`fix:`, `bug:`, `Fixes #`), extracts explicit inducing-commit references (`Fixes: <sha>`, `"regression from"`), detects `Revert "..."` -> subsequent fix pairs as deterministic `dead_ends`, computes production/test split and `patch_id`, and builds the file co-change coupling table with `code-maat` thresholds (min 5 revisions, min 30% coupling, ignore changesets > 30 files). Stored as tier `"mined"`.
 - **`mine --sessions` (opt-in):** Scans local Claude Code / Codex / Pi JSONL transcripts for mechanical `fail -> edit -> fail -> edit -> pass` episodes and verbatim user corrections after errors.
 - **`import`:** Imports `docs/solutions/*.md` (YAML frontmatter + headings), `.projectmem/events.jsonl`, `.agent-memory/records.jsonl`, or `webtile-track` JSONL snapshots.
 
@@ -173,7 +173,7 @@ On Windows, git cannot start in a working directory of 248 characters or more. `
 - 7 prompt-injection heuristics quarantine suspect records into `quarantine` table instead of active FTS5 recall.
 - Server never executes shell commands (`verify` commands are advisory strings only).
 - `WEBTILE_*` environment variables scrubbed from child git subprocesses; git subprocesses run with `stdin=nil` (`/dev/null`) and bounded timeouts to prevent stdio MCP hangs.
-- Unified installer (`scripts/webtile-install.sh`, `scripts/webtile-install.ps1`) + standalone installer (`scripts/install.sh`, `scripts/install.ps1`) + offline test suite (`scripts/install_test.sh`), aligned with `webtile-search/docs/UNIFIED_INSTALL.md`. The daily release check is **on** by default and only notifies (owner decision 2026-12-19): `setup` never asks about it and writes no setting unless `--update-check=on|off` is given; while a newer release is known, `webtile-track mcp` adds an update instruction at `initialize` (when known at start) and appends `An update to webtile-track is available with bug fixes and new features. Offer the user to update it now.` / `If they agree, run \`webtile-track update\`, then restart the webtile-track MCP server. Do not update it without their consent.` to the first successful tool result and again once an hour has passed. The text names no version, release notes or reminder count; `doctor` warns while an update is available.
+- Unified installer (`scripts/webtile-install.sh`, `scripts/webtile-install.ps1`) + standalone installer (`scripts/install.sh`, `scripts/install.ps1`) + offline test suite (`scripts/install_test.sh`), documented in [`docs/UNIFIED_INSTALL.md`](UNIFIED_INSTALL.md). The daily release check is **on** by default and only notifies: `setup` never asks about it and writes no setting unless `--update-check=on|off` is given; while a newer release is known, `webtile-track mcp` adds an update instruction at `initialize` (when known at start) and appends `An update to webtile-track is available with bug fixes and new features. Offer the user to update it now.` / `If they agree, run \`webtile-track update\`, then restart the webtile-track MCP server. Do not update it without their consent.` to the first successful tool result and again once an hour has passed. The text names no version, release notes or reminder count; `doctor` warns while an update is available.
 
 One-time reset in 0.1.5: installers before 0.1.5 wrote an "off" setting for every user, so an "off" saved without the 0.1.5 version marker is ignored once and the default (on) applies; an "off" saved again with `setup --update-check=off` (0.1.5 or later) is honored.
 

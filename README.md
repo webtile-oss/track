@@ -1,8 +1,8 @@
 <a href="https://webtile.sh/track/">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/webtile-oss/track/main/assets/banner-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/webtile-oss/track/main/assets/banner-light.svg">
-    <img alt="Webtile Track: local bug-pattern memory that keeps agents from repeating solved mistakes." src="https://raw.githubusercontent.com/webtile-oss/track/main/assets/banner-light.svg" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.gif">
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.gif">
+    <img alt="Webtile Track: local bug-pattern memory for AI coding agents. A Bayer-dithered open hand holds a single pink river stone with slow concentric ripples." src="assets/banner-light.gif" width="100%">
   </picture>
 </a>
 
@@ -218,3 +218,14 @@ agent, hook, or CLI
 - Development workflow and MIT licensing policy: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - Detailed design specification: [`docs/SPEC.md`](docs/SPEC.md)
 - License: [`LICENSE`](LICENSE) (MIT)
+
+<p>
+  <a href="https://webtile.sh">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/studio-mark-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="assets/studio-mark-light.svg">
+      <img alt="Webtile Studios" src="assets/studio-mark-light.svg" height="16" align="absmiddle">
+    </picture>
+    &nbsp;<strong>Webtile Studios</strong>
+  </a>
+</p>
